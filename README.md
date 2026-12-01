@@ -6,6 +6,8 @@ Automated process to prep computers for customer delivery.
 - Verifies/repairs WinGet (App Installer)
 - Runs Windows Update until current or a reboot is needed
 - Removes bloatware (exact AppX package names) and Dropbox promotions
+- Detects Dell / HP / Lenovo and optionally runs that brand's cleanup script and installs its
+  driver/update tool (Dell Command Update, HP Image Assistant, Lenovo System Update)
 - Optionally turns off Smart App Control
 - Installs Chrome, Firefox and Adobe Acrobat Reader, plus any optional apps you pick, then upgrades everything
 - Power plan: high performance, no sleep on AC, lid/button actions, Fast Startup off
@@ -23,6 +25,8 @@ A transcript is written to `C:\Installs`.
 ```
 BloatBlaster.ps1              The setup script (the only copy). Runs with or without the GUI.
 agents\                       Agent MSIs to install (not in the repo; add them on the tech's copy)
+Vendors\                      Brand cleanup scripts: Remove-Dell/HP/Lenovo-Bloatware.ps1
+                              (can also be run on their own, e.g. through RMM)
 GUI\BloatBlaster_GUI.cmd      Double-click to start the GUI
 GUI\BloatBlaster_GUI.ps1      The GUI (reads its app lists from ..\BloatBlaster.ps1)
 Versions\                     Older versions, including BloatBlaster_CLI_STABLE.ps1 (last field-tested
@@ -50,8 +54,8 @@ Set-ExecutionPolicy -Scope Process Bypass
 .\BloatBlaster.ps1
 ```
 
-It asks its questions up front (optional apps, taskbar, time zone, Microsoft 365, Smart App Control),
-then runs unattended.
+It asks its questions up front (optional apps, taskbar, time zone, Microsoft 365, Smart App Control,
+and on a Dell/HP/Lenovo PC the brand cleanup and driver tool), then runs unattended.
 
 To skip the questions entirely, pass the answers as parameters:
 
@@ -60,9 +64,20 @@ To skip the questions entirely, pass the answers as parameters:
 ```
 
 Unattended parameters: `-OptionalAppIds`, `-ResetTaskbar`, `-SetTimeZone`, `-InstallOffice`,
-`-DisableSmartAppControl`, and `-SkipStep` (WinGet, WindowsUpdate, Bloatware, Apps, Power, Startup,
+`-DisableSmartAppControl`, `-RemoveVendorBloat`, `-InstallVendorTool`, `-Vendor` (Auto, Dell, HP,
+Lenovo; Auto detects the brand), and `-SkipStep` (WinGet, WindowsUpdate, Bloatware, Apps, Power, Startup,
 DiskCleanup, RestorePoint, Agents). Paths: `-LogFolder`, `-AgentsFolder`, `-OfficeFolder`,
-`-OfficeConfigFile`.
+`-OfficeConfigFile`, `-VendorScriptsFolder`.
+
+## Manufacturer cleanup
+
+The brand is read from the PC (`Win32_ComputerSystem.Manufacturer`). HPE servers are not treated
+as HP. The brand cleanup runs right after the main bloatware removal, in its own PowerShell
+process, and logs to `C:\Installs\<Brand>_Bloatware_Removal.log`. The driver tool installs with
+the other apps, after the cleanup. On Dell, `-KeepDellCommandUpdate` is passed to the cleanup
+script whenever Dell Command Update is being installed, so the cleanup doesn't remove it.
+
+Brands, scripts and tools are listed in `$VendorCatalog` in `BloatBlaster.ps1`.
 
 ## Editing the app lists
 

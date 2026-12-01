@@ -220,6 +220,19 @@ function Read-BloatBlasterScript {
             ForEach-Object { $_.SafeGetValue() })
     }
 
+    # $VendorCatalog = @{ Dell = @{...}; HP = @{...}; ... } (outermost hashtable only)
+    $vendorCatalog = $null
+    $vendorAssign = $ast.Find({
+            param($n)
+            $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+            $n.Left.VariablePath.UserPath -eq 'VendorCatalog'
+        }, $true)
+    if ($vendorAssign) {
+        $outer = $vendorAssign.Right.Find({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true)
+        try { $vendorCatalog = $outer.SafeGetValue() } catch { $vendorCatalog = $null }
+    }
+
     $bloat = @()
     if ($params['AppsToRemove'] -and $params['AppsToRemove'].DefaultValue) {
         $bloat = @($params['AppsToRemove'].DefaultValue.FindAll({
@@ -231,6 +244,8 @@ function Read-BloatBlasterScript {
         Path             = $Path
         SupportsGui      = $params.ContainsKey('Unattended') -and $params.ContainsKey('SkipStep')
         SupportsSac      = $params.ContainsKey('DisableSmartAppControl')
+        SupportsVendor   = $params.ContainsKey('RemoveVendorBloat') -and $params.ContainsKey('InstallVendorTool') -and $vendorCatalog
+        VendorCatalog    = $vendorCatalog
         Required         = @(& $getHashtables 'RequiredApps')
         Optional         = @(& $getHashtables 'OptionalSoftware')
         Bloatware        = $bloat
@@ -261,6 +276,7 @@ $StepDefs = @(
     @{ Key = 'WinGet';        Name = 'WinGet';          Section = 'Updating App Installer and verifying WinGet'; Box = 'StepWinGet' }
     @{ Key = 'WindowsUpdate'; Name = 'Windows Update';  Section = 'Windows Update';                Box = 'StepWindowsUpdate' }
     @{ Key = 'Bloatware';     Name = 'Bloatware';       Section = 'Targeted application removal'; Box = 'StepBloatware' }
+    @{ Key = 'VendorBloat';   Name = 'Brand bloatware'; Section = 'Manufacturer bloatware*';       Box = 'OptVendorBloat' }
     @{ Key = 'SmartAppControl'; Name = 'Smart App Control'; Section = 'Smart App Control';         Box = 'OptSmartApp' }
     @{ Key = 'Apps';          Name = 'Apps';            Section = 'Application installs*';        Box = 'StepApps' }
     @{ Key = 'Power';         Name = 'Power';           Section = 'Power settings';                Box = 'StepPower' }
@@ -445,6 +461,17 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                 <CheckBox x:Name="StepAgents" Style="{StaticResource StepBox}" IsChecked="True">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Install management agents" FontWeight="SemiBold"/>
                     <TextBlock x:Name="AgentsHint" Style="{StaticResource Hint}" Text="Every MSI in the agents folder."/></StackPanel>
+                </CheckBox>
+
+                <TextBlock Style="{StaticResource Section}" Text="MANUFACTURER"/>
+                <TextBlock x:Name="VendorInfo" Style="{StaticResource Hint}" Foreground="#374151" Margin="0,0,0,4" Text="Detecting..."/>
+                <CheckBox x:Name="OptVendorBloat" Style="{StaticResource StepBox}">
+                  <StackPanel Margin="4,0,0,0"><TextBlock x:Name="VendorBloatTitle" Text="Remove brand bloatware" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="VendorBloatHint" Style="{StaticResource Hint}"/></StackPanel>
+                </CheckBox>
+                <CheckBox x:Name="OptVendorTool" Style="{StaticResource StepBox}">
+                  <StackPanel Margin="4,0,0,0"><TextBlock x:Name="VendorToolTitle" Text="Install driver/update tool" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="VendorToolHint" Style="{StaticResource Hint}"/></StackPanel>
                 </CheckBox>
 
                 <TextBlock Style="{StaticResource Section}" Text="OPTIONAL (THE SCRIPT USED TO ASK THESE)"/>
@@ -747,6 +774,53 @@ function Update-SacOption {
     }
 }
 
+# Detects the PC's brand with the script's own $VendorCatalog and sets up the Manufacturer options
+function Update-VendorOption {
+    if (-not $state.ContainsKey('Device')) {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+        $state.Device = @{ Manufacturer = ([string]$cs.Manufacturer).Trim(); Model = ([string]$cs.Model).Trim() }
+    }
+    $dev  = $state.Device
+    $info = $null
+    $cat  = if ($state.Script) { $state.Script.VendorCatalog } else { $null }
+    if ($cat) {
+        foreach ($k in $cat.Keys) { if ($dev.Manufacturer -match $cat[$k].Match) { $info = $cat[$k]; break } }
+    }
+    $state.VendorInfo = $info
+
+    $boxes = $ui.OptVendorBloat, $ui.OptVendorTool
+    if (-not ($state.Script -and $state.Script.SupportsVendor)) {
+        foreach ($b in $boxes) { $b.IsChecked = $false; $b.IsEnabled = $false }
+        $ui.VendorInfo.Text = "This PC: $($dev.Manufacturer) $($dev.Model). This version of the script has no manufacturer options."
+        $ui.VendorBloatHint.Text = ''; $ui.VendorToolHint.Text = ''
+        return
+    }
+    if (-not $info) {
+        foreach ($b in $boxes) { $b.IsChecked = $false; $b.IsEnabled = $false }
+        $ui.VendorInfo.Text      = "This PC: $($dev.Manufacturer) $($dev.Model). Not Dell, HP or Lenovo, so there's nothing brand-specific to do."
+        $ui.VendorBloatTitle.Text = 'Remove brand bloatware'
+        $ui.VendorToolTitle.Text  = 'Install driver/update tool'
+        $ui.VendorBloatHint.Text = ''; $ui.VendorToolHint.Text = ''
+        return
+    }
+
+    $ui.VendorInfo.Text       = "This PC: $($dev.Manufacturer) $($dev.Model)"
+    $ui.VendorBloatTitle.Text = "Remove $($info.Name) bloatware"
+    $ui.VendorToolTitle.Text  = "Install $($info.ToolName)"
+    $ui.OptVendorTool.IsEnabled = $true
+    $ui.VendorToolHint.Text   = "Installed with winget ($($info.ToolId)) in the Apps step."
+
+    $vendorScript = Join-Path (Join-Path (Split-Path -Parent $state.Script.Path) 'Vendors') $info.Script
+    if (Test-Path -LiteralPath $vendorScript -PathType Leaf) {
+        $ui.OptVendorBloat.IsEnabled = $true
+        $ui.VendorBloatHint.Text = "Runs Vendors\$($info.Script)."
+    }
+    else {
+        $ui.OptVendorBloat.IsChecked = $false; $ui.OptVendorBloat.IsEnabled = $false
+        $ui.VendorBloatHint.Text = "Vendors\$($info.Script) not found next to the script."
+    }
+}
+
 # Rebuilds the step chips as "pending" from the current checkboxes (not during or right after a run)
 function Reset-StepChips {
     if ($state.Running) { return }
@@ -842,6 +916,7 @@ function Import-ScriptInfo {
     else { Show-Banner $null }
 
     Update-SacOption
+    Update-VendorOption
     Update-PathStatus
     Update-StepSelection
 }
@@ -1018,6 +1093,13 @@ function Start-Setup {
            "Bloatware to remove: $($bloat.Count) app(s)`n`n"
     if ((Get-StepEnabled 'Office') -and $ui.OfficeStatus.Text -like "$([char]0x26A0)*") { $msg += "Note: Microsoft 365 files are missing, so that step will fail.`n" }
     if ((Get-StepEnabled 'Taskbar')) { $msg += "Note: Explorer will restart to reset the taskbar.`n" }
+    if ($state.VendorInfo -and ((Get-StepEnabled 'VendorBloat') -or $ui.OptVendorTool.IsChecked)) {
+        $vi = $state.VendorInfo
+        $what = @()
+        if (Get-StepEnabled 'VendorBloat') { $what += "remove bloatware ($($vi.Script))" }
+        if ($ui.OptVendorTool.IsChecked)   { $what += "install $($vi.ToolName)" }
+        $msg += "$($vi.Name): $($what -join ', ').`n"
+    }
     if ((Get-StepEnabled 'SmartAppControl')) { $msg += "Note: Smart App Control will be turned off. It usually can't be turned back on without reinstalling Windows.`n" }
     $msg += "`nThis changes system settings and can take an hour or more."
     if (-not (Confirm-Action $msg 'Run setup?' 'Question')) { return }
@@ -1039,6 +1121,8 @@ function Start-Setup {
     if (Get-StepEnabled 'TimeZone')   { $parts += '-SetTimeZone' }
     if (Get-StepEnabled 'Office')     { $parts += '-InstallOffice' }
     if (Get-StepEnabled 'SmartAppControl') { $parts += '-DisableSmartAppControl' }
+    if (Get-StepEnabled 'VendorBloat')     { $parts += '-RemoveVendorBloat' }
+    if ($ui.OptVendorTool.IsChecked)       { $parts += '-InstallVendorTool' }
 
     $launcher = Join-Path $env:TEMP ("BloatBlaster_GUI_{0:yyyyMMdd_HHmmss}.ps1" -f (Get-Date))
     $body = @(
@@ -1108,10 +1192,22 @@ $stepBoxes = $StepDefs | ForEach-Object { $_.Box }
 foreach ($b in $stepBoxes) { $ui[$b].Add_Click({ Update-StepSelection }) }
 
 # App installs need WinGet (these run before the generic handler above, then it refreshes)
-$ui.StepApps.Add_Click({ if ($ui.StepApps.IsChecked) { $ui.StepWinGet.IsChecked = $true }; Update-StepSelection })
-$ui.StepWinGet.Add_Click({ if (-not $ui.StepWinGet.IsChecked) { $ui.StepApps.IsChecked = $false }; Update-StepSelection })
+$ui.StepApps.Add_Click({
+    if ($ui.StepApps.IsChecked) { $ui.StepWinGet.IsChecked = $true } else { $ui.OptVendorTool.IsChecked = $false }
+    Update-StepSelection
+})
+$ui.StepWinGet.Add_Click({
+    if (-not $ui.StepWinGet.IsChecked) { $ui.StepApps.IsChecked = $false; $ui.OptVendorTool.IsChecked = $false }
+    Update-StepSelection
+})
+# The driver tool installs in the Apps step, which needs WinGet
+$ui.OptVendorTool.Add_Click({
+    if ($ui.OptVendorTool.IsChecked) { $ui.StepApps.IsChecked = $true; $ui.StepWinGet.IsChecked = $true }
+    Update-StepSelection
+})
 
-$ui.StepsAll.Add_Click({  foreach ($b in $stepBoxes) { $ui[$b].IsChecked = $true };  Update-StepSelection })
+# Select all skips options that are greyed out on this PC
+$ui.StepsAll.Add_Click({  foreach ($b in $stepBoxes) { if ($ui[$b].IsEnabled) { $ui[$b].IsChecked = $true } };  Update-StepSelection })
 $ui.StepsNone.Add_Click({ foreach ($b in $stepBoxes) { $ui[$b].IsChecked = $false }; Update-StepSelection })
 
 # Checklist clicks bubble up from the item checkboxes

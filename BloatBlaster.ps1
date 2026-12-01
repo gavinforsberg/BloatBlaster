@@ -86,6 +86,21 @@ param (
     # back on without reinstalling or resetting Windows.
     [switch]$DisableSmartAppControl,
 
+    # ----- Manufacturer (Dell / HP / Lenovo) -----
+    # Auto detects the brand from the PC; set it to force one.
+    [ValidateSet('Auto', 'Dell', 'HP', 'Lenovo')]
+    [string]$Vendor = 'Auto',
+
+    # Runs the brand's cleanup script from the Vendors folder (e.g. Remove-Dell-Bloatware.ps1)
+    [switch]$RemoveVendorBloat,
+
+    # Installs the brand's driver/update tool with winget
+    # (Dell Command Update, HP Image Assistant, Lenovo System Update)
+    [switch]$InstallVendorTool,
+
+    # Folder with the brand cleanup scripts. Defaults to .\Vendors next to this script.
+    [string]$VendorScriptsFolder,
+
     # Steps to skip. Works with or without -Unattended.
     [ValidateSet('WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Startup', 'DiskCleanup', 'RestorePoint', 'Agents')]
     [string[]]$SkipStep = @()
@@ -149,6 +164,15 @@ $OptionalSoftware = @(
     @{ Name = 'Wireshark';            Id = 'WiresharkFoundation.Wireshark' }
     @{ Name = 'Zoom';                 Id = 'Zoom.Zoom' }
 )
+
+# Brand-specific cleanup script and driver/update tool, keyed by -Vendor name.
+# Match is tested against Win32_ComputerSystem.Manufacturer.
+# KeepToolSwitch is passed to the cleanup script when the tool is being installed, so it isn't removed.
+$VendorCatalog = @{
+    Dell   = @{ Name = 'Dell';   Match = '^Dell';                     Script = 'Remove-Dell-Bloatware.ps1';   ToolName = 'Dell Command Update';  ToolId = 'Dell.CommandUpdate';  KeepToolSwitch = 'KeepDellCommandUpdate' }
+    HP     = @{ Name = 'HP';     Match = '^(HP(?!E)\b|Hewlett[- ]?Packard(?! Enterprise))'; Script = 'Remove-HP-Bloatware.ps1';     ToolName = 'HP Image Assistant';   ToolId = 'HP.ImageAssistant';   KeepToolSwitch = '' }
+    Lenovo = @{ Name = 'Lenovo'; Match = '^Lenovo';                   Script = 'Remove-Lenovo-Bloatware.ps1'; ToolName = 'Lenovo System Update'; ToolId = 'Lenovo.SystemUpdate'; KeepToolSwitch = '' }
+}
 
 #endregion
 
@@ -928,6 +952,67 @@ function Set-CentralTimeZone {
 
 #endregion
 
+#region ---------- Manufacturer (Dell / HP / Lenovo) ----------
+
+# Detects the PC's brand (or uses -Vendor) and returns the matching $VendorCatalog entry.
+function Get-DeviceVendor {
+    param([string]$Override = 'Auto')
+
+    $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+    $manufacturer = ([string]$cs.Manufacturer).Trim()
+    $model        = ([string]$cs.Model).Trim()
+
+    $key = $null
+    if ($Override -and $Override -ne 'Auto') { $key = $Override }
+    else {
+        foreach ($k in $VendorCatalog.Keys) {
+            if ($manufacturer -match $VendorCatalog[$k].Match) { $key = $k; break }
+        }
+    }
+
+    [pscustomobject]@{
+        Manufacturer = $manufacturer
+        Model        = $model
+        Key          = $key
+        Info         = if ($key) { $VendorCatalog[$key] } else { $null }
+    }
+}
+
+# Runs the brand cleanup script in its own PowerShell process (the scripts call exit
+# and set their own preferences, so they're kept out of this session).
+function Invoke-VendorBloatRemoval {
+    param(
+        [Parameter(Mandatory = $true)]$Device,
+        [string]$Folder,
+        [switch]$KeepTool
+    )
+
+    $info = $Device.Info
+    Write-Section "Manufacturer bloatware ($($info.Name))"
+
+    $path = Join-Path $Folder $info.Script
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        Set-Failure "Cleanup script not found: $path. Skipping $($info.Name) bloatware removal."
+        return
+    }
+
+    $vendorLog = Join-Path $LogFolder ('{0}_Bloatware_Removal.log' -f $info.Name)
+    $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $path, '-LogPath', $vendorLog)
+    if ($KeepTool -and $info.KeepToolSwitch) {
+        $psArgs += "-$($info.KeepToolSwitch)"
+        Write-Host "  Keeping $($info.ToolName) (it is being installed)."
+    }
+
+    Write-Host "  Running $($info.Script) (log: $vendorLog)"
+    & (Join-Path $PSHOME 'powershell.exe') @psArgs | Out-Host
+    $code = $LASTEXITCODE
+
+    if ($code -eq 0) { Write-Host "  $($info.Name) bloatware removal verified." -ForegroundColor Green }
+    else             { Set-Failure "$($info.Script) exited with code $code. Some $($info.Name) software may remain; see the lines above or $vendorLog." }
+}
+
+#endregion
+
 #region ---------- Smart App Control ----------
 
 # Returns On, Evaluation, Off or NotAvailable (older Windows / no Smart App Control)
@@ -1176,12 +1261,21 @@ if (-not $AgentsFolder) {
     $AgentsFolder = Join-Path $base 'agents'
 }
 
+if (-not $VendorScriptsFolder) {
+    $base = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+    $VendorScriptsFolder = Join-Path $base 'Vendors'
+}
+
 if (-not (Test-Path $LogFolder)) { New-Item -ItemType Directory -Path $LogFolder -Force | Out-Null }
 $logFile = Join-Path $LogFolder ('BloatBlaster_{0}_{1:yyyyMMdd_HHmmss}.log' -f $env:COMPUTERNAME, (Get-Date))
 Start-Transcript -Path $logFile | Out-Null
 
 try {
     Test-RunningAsConsoleUser
+
+    $device        = Get-DeviceVendor -Override $Vendor
+    $doVendorBloat = [bool]$RemoveVendorBloat
+    $doVendorTool  = [bool]$InstallVendorTool
 
     if ($Unattended) {
         # Answers come from parameters (e.g. BloatBlaster_GUI.ps1)
@@ -1209,6 +1303,39 @@ try {
         if (-not $doSac -and $sacNow -in 'On', 'Evaluation') {
             $doSac = Read-YesNo "Smart App Control is '$sacNow'. Turn it off? (It usually can't be turned back on without reinstalling Windows.)"
         }
+
+        # Brand-specific cleanup and driver tool
+        if ($device.Key) {
+            $info = $device.Info
+            Write-Host "`nThis PC: $($device.Manufacturer) $($device.Model) (using $($info.Name) options)" -ForegroundColor Cyan
+            if (-not $doVendorBloat) {
+                $doVendorBloat = Read-YesNo "Remove $($info.Name) bloatware with $($info.Script)?"
+            }
+            if (-not $doVendorTool -and $info.ToolId -notin @($selectedOptional | ForEach-Object { $_.Id })) {
+                $doVendorTool = Read-YesNo "Install $($info.ToolName)?"
+            }
+        }
+        else {
+            Write-Host "`nThis PC: '$($device.Manufacturer)'. No Dell/HP/Lenovo cleanup or driver tool applies (use -Vendor to force one)."
+        }
+    }
+
+    # Brand options only apply to a recognised brand
+    if (-not $device.Key -and ($doVendorBloat -or $doVendorTool)) {
+        Write-Warning "Manufacturer '$($device.Manufacturer)' is not Dell, HP or Lenovo. Skipping brand cleanup and driver tool (use -Vendor to force one)."
+        $doVendorBloat = $false
+        $doVendorTool  = $false
+    }
+
+    # Picking the tool from the optional apps list counts as installing it
+    if ($device.Key -and $device.Info.ToolId -in @($selectedOptional | ForEach-Object { $_.Id })) { $doVendorTool = $true }
+
+    # The driver tool installs with the other apps
+    if ($doVendorTool -and $device.Info.ToolId -notin @($selectedOptional | ForEach-Object { $_.Id })) {
+        $selectedOptional += @{ Name = $device.Info.ToolName; Id = $device.Info.ToolId }
+    }
+    if ($doVendorTool -and 'Apps' -in $SkipStep) {
+        Write-Warning "$($device.Info.ToolName) will not be installed because the Apps step is skipped."
     }
 
     Write-Host "`nOptional apps:  $(if ($selectedOptional.Count) { ($selectedOptional | ForEach-Object { $_.Name }) -join ', ' } else { 'None' })"
@@ -1216,12 +1343,22 @@ try {
     Write-Host "Set time zone:  $doTimeZone"
     Write-Host "Install M365:   $doOffice"
     Write-Host "Disable SAC:    $doSac"
+    if ($device.Key) {
+        Write-Host "Manufacturer:   $($device.Info.Name) ($($device.Manufacturer) $($device.Model))"
+        Write-Host "Brand cleanup:  $doVendorBloat"
+        Write-Host "Driver tool:    $(if ($doVendorTool) { $device.Info.ToolName } else { 'False' })"
+    }
+    else {
+        Write-Host "Manufacturer:   $($device.Manufacturer) (no brand options)"
+    }
     if ($SkipStep.Count) { Write-Host "Skipping:       $($SkipStep -join ', ')" }
     Write-Host "`nAll questions answered. The rest of setup runs unattended." -ForegroundColor Green
 
     if ('WinGet'        -notin $SkipStep) { [void](Initialize-WinGet) }
     if ('WindowsUpdate' -notin $SkipStep) { Invoke-WindowsUpdate -MaxCycles $MaxUpdateCycles }
     if ('Bloatware'     -notin $SkipStep) { Remove-Bloatware -Apps $AppsToRemove }
+    # Before app installs, so the driver tool is installed fresh after the brand cleanup
+    if ($doVendorBloat) { Invoke-VendorBloatRemoval -Device $device -Folder $VendorScriptsFolder -KeepTool:$doVendorTool }
     # Before app installs, since Smart App Control can block some installers
     if ($doSac) { Disable-SmartAppControl } else { Write-Host "`nSmart App Control not changed." }
     if ('Apps'          -notin $SkipStep) { Install-Application -Required $RequiredApps -Optional $selectedOptional }
