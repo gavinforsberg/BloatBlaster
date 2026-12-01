@@ -13,6 +13,7 @@ Automated process to prep computers for customer delivery.
 - Installs Chrome, Firefox and Adobe Acrobat Reader, plus any optional apps you pick, then upgrades everything
 - Power plan: high performance, no sleep on AC, lid/button actions, Fast Startup off
 - Disables Teams, Edge, OneDrive, Webex and Copilot at startup
+- Optionally runs the bundled Win11Debloat for AI, telemetry, ads and UI tweaks
 - Optionally resets taskbar pins and sets the time zone to Central
 - Runs Disk Cleanup (never touches Downloads)
 - Creates a restore point named 'Initial Setup'
@@ -29,6 +30,7 @@ agents\                       Agent MSIs to install (not in the repo; add them o
 Vendors\                      Cleanup scripts: Remove-Dell/HP/Lenovo-Bloatware.ps1 and
                               Remove_McAfee_ConsumerExtras.ps1 (each can also be run on its
                               own, e.g. through RMM)
+Vendors\Win11Debloat\         Win11Debloat release, bundled unchanged (see below)
 GUI\BloatBlaster_GUI.cmd      Double-click to start the GUI
 GUI\BloatBlaster_GUI.ps1      The GUI (reads its app lists from ..\BloatBlaster.ps1)
 Versions\                     Older versions, including BloatBlaster_CLI_STABLE.ps1 (last field-tested
@@ -57,8 +59,8 @@ Set-ExecutionPolicy -Scope Process Bypass
 ```
 
 It asks its questions up front (optional apps, taskbar, time zone, Microsoft 365, Smart App Control,
-on a Dell/HP/Lenovo PC the brand cleanup and driver tool, and McAfee removal when McAfee is
-installed), then runs unattended.
+on a Dell/HP/Lenovo PC the brand cleanup and driver tool, McAfee removal when McAfee is
+installed, and Win11Debloat with the default tweaks), then runs unattended.
 
 To skip the questions entirely, pass the answers as parameters:
 
@@ -67,7 +69,7 @@ To skip the questions entirely, pass the answers as parameters:
 ```
 
 Unattended parameters: `-OptionalAppIds`, `-ResetTaskbar`, `-SetTimeZone`, `-InstallOffice`,
-`-DisableSmartAppControl`, `-RemoveMcAfee`, `-McAfeeCloseBrowsers`, `-RemoveVendorBloat`, `-InstallVendorTool`, `-Vendor` (Auto, Dell, HP,
+`-DisableSmartAppControl`, `-RunWin11Debloat`, `-Win11DebloatOptions`, `-RemoveMcAfee`, `-McAfeeCloseBrowsers`, `-RemoveVendorBloat`, `-InstallVendorTool`, `-Vendor` (Auto, Dell, HP,
 Lenovo; Auto detects the brand), and `-SkipStep` (WinGet, WindowsUpdate, Bloatware, Apps, Power, Startup,
 DiskCleanup, RestorePoint, Agents). Paths: `-LogFolder`, `-AgentsFolder`, `-OfficeFolder`,
 `-OfficeConfigFile`, `-VendorScriptsFolder`.
@@ -97,6 +99,24 @@ McAfee but can't remove it silently). It logs to `C:\Installs\McAfee_Removal.log
   finishes after the next browser restart.
 - In console mode it only asks when McAfee software is found. The GUI option is always available,
   because it also cleans up leftover McAfee browser extensions.
+
+## Win11Debloat
+
+[Win11Debloat](https://github.com/Raphire/Win11Debloat) (MIT licence) is bundled unchanged in
+`Vendors\Win11Debloat` (release 2026.07.11), so every tech runs the same tested version and
+nothing is downloaded at setup time. `-RunWin11Debloat` runs it silently in its own PowerShell
+process after the startup-apps step, logging to `C:\Installs\Win11Debloat.log`.
+
+- Only the tweaks in `$Win11DebloatCatalog` in `BloatBlaster.ps1` are offered (AI features,
+  telemetry, ads and suggestions, widgets, a few UI options). `Default = $true` entries are used
+  unless `-Win11DebloatOptions` lists others; the GUI shows them as a checklist on the
+  Win11Debloat tab. App removal and Fast Startup are left to BloatBlaster.
+- Per-user tweaks apply to the account running setup. Win11Debloat restarts Explorer at the end.
+- Its registry backups, logs and saved settings land in `Vendors\Win11Debloat` and are ignored
+  by git (its own `.gitignore`).
+- To update: replace `Vendors\Win11Debloat` with a newer release, then check that each Id in
+  `$Win11DebloatCatalog` is still a parameter of `Win11Debloat.ps1`. Unknown Ids are skipped
+  with a warning at run time.
 
 ## Editing the app lists
 

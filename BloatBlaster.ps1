@@ -110,6 +110,14 @@ param (
     # files now. Unsaved browser work is lost. Without it, extension removal waits for a browser restart.
     [switch]$McAfeeCloseBrowsers,
 
+    # ----- Win11Debloat (bundled in Vendors\Win11Debloat) -----
+    # Runs Win11Debloat silently with the tweaks below.
+    [switch]$RunWin11Debloat,
+
+    # Win11Debloat tweaks to apply (IDs from $Win11DebloatCatalog). Defaults to the catalog's
+    # Default = $true entries; pass an empty list to apply none.
+    [string[]]$Win11DebloatOptions,
+
     # Steps to skip. Works with or without -Unattended.
     [ValidateSet('WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Startup', 'DiskCleanup', 'RestorePoint', 'Agents')]
     [string[]]$SkipStep = @()
@@ -182,6 +190,38 @@ $VendorCatalog = @{
     HP     = @{ Name = 'HP';     Match = '^(HP(?!E)\b|Hewlett[- ]?Packard(?! Enterprise))'; Script = 'Remove-HP-Bloatware.ps1';     ToolName = 'HP Image Assistant';   ToolId = 'HP.ImageAssistant';   KeepToolSwitch = '' }
     Lenovo = @{ Name = 'Lenovo'; Match = '^Lenovo';                   Script = 'Remove-Lenovo-Bloatware.ps1'; ToolName = 'Lenovo System Update'; ToolId = 'Lenovo.SystemUpdate'; KeepToolSwitch = '' }
 }
+
+# Win11Debloat tweaks BloatBlaster offers. Id is the Win11Debloat parameter, Name is its own label.
+# Left out on purpose: app removal and Fast Startup (BloatBlaster does those itself), and settings
+# that hurt end users (notifications, location, Find My Device).
+$Win11DebloatCatalog = @(
+    @{ Id = 'DisableCopilot';                 Name = 'Disable Microsoft Copilot';                                   Default = $true }
+    @{ Id = 'DisableRecall';                  Name = 'Disable Windows Recall';                                      Default = $true }
+    @{ Id = 'DisableClickToDo';               Name = 'Disable Click To Do, AI text & image analysis';               Default = $true }
+    @{ Id = 'DisableAISvcAutoStart';          Name = 'Prevent AI service from starting automatically';              Default = $true }
+    @{ Id = 'DisablePaintAI';                 Name = 'Disable AI features in Paint';                                Default = $true }
+    @{ Id = 'DisableNotepadAI';               Name = 'Disable AI features in Notepad';                              Default = $true }
+    @{ Id = 'DisableEdgeAI';                  Name = 'Disable AI features in Microsoft Edge';                       Default = $true }
+    @{ Id = 'DisableTelemetry';               Name = 'Disable telemetry, tracking & targeted ads';                  Default = $true }
+    @{ Id = 'DisableBing';                    Name = 'Disable Bing web search & Copilot integration in search';     Default = $true }
+    @{ Id = 'DisableSuggestions';             Name = 'Disable tips, tricks & suggested content throughout Windows'; Default = $true }
+    @{ Id = 'DisableLockscreenTips';          Name = 'Disable tips & tricks on the lock screen';                    Default = $true }
+    @{ Id = 'DisableEdgeAds';                 Name = 'Disable ads, suggestions and newsfeed in Edge';               Default = $true }
+    @{ Id = 'DisableSettings365Ads';          Name = 'Hide Microsoft 365 Copilot ads in Settings Home';             Default = $true }
+    @{ Id = 'DisableStoreSearchSuggestions';  Name = 'Disable Microsoft Store app suggestions in search';           Default = $true }
+    @{ Id = 'DisableDeviceAutoAppDownload';   Name = 'Prevent Windows from auto-installing device companion apps';  Default = $true }
+    @{ Id = 'DisableWidgets';                 Name = 'Disable widgets on the taskbar & lock screen';                Default = $true }
+    @{ Id = 'HideChat';                       Name = 'Hide Chat (meet now) icon on the taskbar';                    Default = $true }
+    @{ Id = 'ShowKnownFileExt';               Name = 'Show file extensions for known file types';                   Default = $false }
+    @{ Id = 'DisableStartRecommended';        Name = 'Hide recommended section in the start menu';                  Default = $false }
+    @{ Id = 'DisableStartPhoneLink';          Name = 'Disable Phone Link integration in the start menu';            Default = $false }
+    @{ Id = 'DisableDesktopSpotlight';        Name = 'Disable Windows Spotlight for desktop';                       Default = $false }
+    @{ Id = 'DisableSettingsHome';            Name = "Hide Settings 'Home' page";                                   Default = $false }
+    @{ Id = 'DisableDeliveryOptimization';    Name = 'Disable sharing downloaded updates with other PCs';           Default = $false }
+    @{ Id = 'TaskbarAlignLeft';               Name = 'Align taskbar to the left';                                   Default = $false }
+    @{ Id = 'EnableEndTask';                  Name = "Show 'End Task' option in taskbar context menu";              Default = $false }
+    @{ Id = 'DisableBitlockerAutoEncryption'; Name = 'Disable BitLocker automatic device encryption';               Default = $false }
+)
 
 #endregion
 
@@ -1088,6 +1128,64 @@ function Invoke-McAfeeRemoval {
 
 #endregion
 
+#region ---------- Win11Debloat ----------
+
+# Version and supported parameters of the bundled Win11Debloat.ps1 (read without running it)
+function Get-Win11DebloatInfo {
+    param([string]$Folder)
+
+    $path = Join-Path (Join-Path $Folder 'Win11Debloat') 'Win11Debloat.ps1'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+
+    $text    = Get-Content -LiteralPath $path -Raw
+    $version = if ($text -match '\$script:Version\s*=\s*"([^"]+)"') { $Matches[1] } else { 'unknown' }
+    $errors  = $null
+    $ast     = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errors)
+    $params  = @(if ($ast.ParamBlock) { $ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath } })
+
+    [pscustomobject]@{ Path = $path; Version = $version; Parameters = $params }
+}
+
+# Runs the bundled Win11Debloat silently in its own PowerShell process
+function Invoke-Win11Debloat {
+    param(
+        [string]$Folder,
+        [string[]]$Options
+    )
+
+    Write-Section 'Win11Debloat'
+
+    $info = Get-Win11DebloatInfo -Folder $Folder
+    if (-not $info) {
+        Set-Failure "Win11Debloat not found in $(Join-Path $Folder 'Win11Debloat'). Skipping."
+        return
+    }
+
+    # Only pass tweaks this version of Win11Debloat knows (parameter names change between releases)
+    $Options  = @($Options | Where-Object { $_ })
+    $known    = @($Options | Where-Object { $_ -in $info.Parameters })
+    $unknown  = @($Options | Where-Object { $_ -notin $info.Parameters })
+    foreach ($u in $unknown) { Write-Warning "  Win11Debloat $($info.Version) has no '$u' option; skipped." }
+    if ($known.Count -eq 0) {
+        Write-Host '  No Win11Debloat tweaks selected. Nothing to do.' -ForegroundColor DarkGray
+        return
+    }
+
+    Write-Host "  Win11Debloat $($info.Version), $($known.Count) tweak(s): $($known -join ', ')"
+    Write-Host '  Per-user tweaks apply to the account running setup. Explorer restarts at the end.'
+
+    $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $info.Path, '-Silent', '-LogPath', $LogFolder)
+    $psArgs += @($known | ForEach-Object { "-$_" })
+
+    & (Join-Path $PSHOME 'powershell.exe') @psArgs | Out-Host
+    $code = $LASTEXITCODE
+
+    if ($code -eq 0) { Write-Host "  Win11Debloat finished (log: $(Join-Path $LogFolder 'Win11Debloat.log'))." -ForegroundColor Green }
+    else             { Set-Failure "Win11Debloat exited with code $code. See the lines above or $(Join-Path $LogFolder 'Win11Debloat.log')." }
+}
+
+#endregion
+
 #region ---------- Smart App Control ----------
 
 # Returns On, Evaluation, Off or NotAvailable (older Windows / no Smart App Control)
@@ -1353,6 +1451,14 @@ try {
     $doVendorTool  = [bool]$InstallVendorTool
     $doMcAfee      = [bool]$RemoveMcAfee
     $mcafeeClose   = [bool]$McAfeeCloseBrowsers
+    $doWin11Debloat = [bool]$RunWin11Debloat
+    # Explicit -Win11DebloatOptions (even empty) wins; otherwise the catalog defaults
+    # (@() around the if: an empty result would otherwise become $null)
+    $debloatOptions = @(if ($PSBoundParameters.ContainsKey('Win11DebloatOptions')) { $Win11DebloatOptions | Where-Object { $_ } }
+                        else { $Win11DebloatCatalog | Where-Object { $_.Default } | ForEach-Object { $_.Id } })
+    foreach ($id in $debloatOptions) {
+        if ($id -notin $Win11DebloatCatalog.Id) { Write-Warning "Win11Debloat option '$id' is not in the BloatBlaster list; passing it anyway." }
+    }
 
     if ($Unattended) {
         # Answers come from parameters (e.g. BloatBlaster_GUI.ps1)
@@ -1405,6 +1511,17 @@ try {
             }
             else { Write-Host "`nNo McAfee software found." }
         }
+        # Win11Debloat with the default tweak list (use -Win11DebloatOptions for a custom list)
+        if (-not $doWin11Debloat) {
+            $w11 = Get-Win11DebloatInfo -Folder $VendorScriptsFolder
+            if ($w11 -and $debloatOptions.Count) {
+                $labels = @($debloatOptions | ForEach-Object { $id = $_; $hit = $Win11DebloatCatalog | Where-Object { $_.Id -eq $id }; if ($hit) { $hit.Name } else { $id } })
+                Write-Host "`nWin11Debloat $($w11.Version) tweaks:" -ForegroundColor Cyan
+                foreach ($l in $labels) { Write-Host "  - $l" }
+                $doWin11Debloat = Read-YesNo 'Run Win11Debloat with these tweaks?'
+            }
+        }
+
         if ($doMcAfee -and -not $mcafeeClose -and (Test-BrowserRunning)) {
             $mcafeeClose = Read-YesNo 'A browser is open. Close Chrome/Edge/Firefox during McAfee removal so its extensions can be removed now? (Unsaved browser work is lost.)'
         }
@@ -1442,6 +1559,11 @@ try {
         Write-Host "Manufacturer:   $($device.Manufacturer) (no brand options)"
     }
     Write-Host "Remove McAfee:  $doMcAfee$(if ($doMcAfee -and $mcafeeClose) { ' (closing browsers)' })"
+    if ($doWin11Debloat -and $debloatOptions.Count -eq 0) {
+        Write-Host "`nWin11Debloat: no tweaks selected, so it won't run."
+        $doWin11Debloat = $false
+    }
+    Write-Host "Win11Debloat:   $doWin11Debloat$(if ($doWin11Debloat) { " ($($debloatOptions.Count) tweak(s))" })"
     if ($SkipStep.Count) { Write-Host "Skipping:       $($SkipStep -join ', ')" }
     Write-Host "`nAll questions answered. The rest of setup runs unattended." -ForegroundColor Green
 
@@ -1457,6 +1579,7 @@ try {
     if ('Apps'          -notin $SkipStep) { Install-Application -Required $RequiredApps -Optional $selectedOptional }
     if ('Power'         -notin $SkipStep) { Set-PowerSetting }
     if ('Startup'       -notin $SkipStep) { Disable-StartupApp }
+    if ($doWin11Debloat) { Invoke-Win11Debloat -Folder $VendorScriptsFolder -Options $debloatOptions }
 
     if ($doTaskbar)  { Reset-TaskbarPin }    else { Write-Host "`nTaskbar not reset." }
     if ($doTimeZone) { Set-CentralTimeZone } else { Write-Host "`nTime zone not changed." }

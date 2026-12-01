@@ -247,6 +247,8 @@ function Read-BloatBlasterScript {
         SupportsVendor   = $params.ContainsKey('RemoveVendorBloat') -and $params.ContainsKey('InstallVendorTool') -and $vendorCatalog
         VendorCatalog    = $vendorCatalog
         SupportsMcAfee   = $params.ContainsKey('RemoveMcAfee') -and $params.ContainsKey('McAfeeCloseBrowsers')
+        SupportsW11      = $params.ContainsKey('RunWin11Debloat') -and $params.ContainsKey('Win11DebloatOptions')
+        W11Catalog       = @(& $getHashtables 'Win11DebloatCatalog')
         Required         = @(& $getHashtables 'RequiredApps')
         Optional         = @(& $getHashtables 'OptionalSoftware')
         Bloatware        = $bloat
@@ -283,6 +285,7 @@ $StepDefs = @(
     @{ Key = 'Apps';          Name = 'Apps';            Section = 'Application installs*';        Box = 'StepApps' }
     @{ Key = 'Power';         Name = 'Power';           Section = 'Power settings';                Box = 'StepPower' }
     @{ Key = 'Startup';       Name = 'Startup apps';    Section = 'Disabling startup apps*';      Box = 'StepStartup' }
+    @{ Key = 'Win11Debloat';  Name = 'Win11Debloat';    Section = 'Win11Debloat';                  Box = 'OptWin11Debloat' }
     @{ Key = 'Taskbar';       Name = 'Taskbar';         Section = 'Resetting taskbar pins';        Box = 'OptTaskbar' }
     @{ Key = 'TimeZone';      Name = 'Time zone';       Section = 'Time zone';                     Box = 'OptTimeZone' }
     @{ Key = 'DiskCleanup';   Name = 'Disk Cleanup';    Section = 'Disk Cleanup';                  Box = 'StepDiskCleanup' }
@@ -486,6 +489,12 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                     <TextBlock Style="{StaticResource Hint}" Text="Closes Chrome, Edge and Firefox so McAfee extensions are removed now. Unsaved browser work is lost."/></StackPanel>
                 </CheckBox>
 
+                <TextBlock Style="{StaticResource Section}" Text="WIN11DEBLOAT"/>
+                <CheckBox x:Name="OptWin11Debloat" Style="{StaticResource StepBox}">
+                  <StackPanel Margin="4,0,0,0"><TextBlock Text="Run Win11Debloat" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="W11Hint" Style="{StaticResource Hint}" Text="Checking..."/></StackPanel>
+                </CheckBox>
+
                 <TextBlock Style="{StaticResource Section}" Text="OPTIONAL (THE SCRIPT USED TO ASK THESE)"/>
                 <CheckBox x:Name="OptTaskbar" Style="{StaticResource StepBox}">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Reset taskbar pins" FontWeight="SemiBold"/>
@@ -558,6 +567,34 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                   <DataTemplate>
                     <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay}" Cursor="Hand">
                       <TextBlock Text="{Binding Name}" Margin="4,0,0,0" FontFamily="Cascadia Mono, Consolas" FontSize="12"/>
+                    </CheckBox>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+            </DockPanel>
+          </TabItem>
+
+          <TabItem x:Name="W11Tab" Header="Win11Debloat">
+            <DockPanel Margin="12,10,12,12">
+              <TextBlock DockPanel.Dock="Top" Style="{StaticResource Hint}" Margin="0,0,0,8"
+                         Text="Tweaks applied by the bundled Win11Debloat when 'Run Win11Debloat' is ticked on the Steps tab. Per-user tweaks apply to the account running setup. Most can be undone from Win11Debloat itself."/>
+              <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                <TextBlock x:Name="W11Count" Style="{StaticResource Hint}" VerticalAlignment="Center"/>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                  <Button x:Name="W11Defaults" Style="{StaticResource Small}" Content="Defaults"/>
+                  <Button x:Name="W11All" Style="{StaticResource Small}" Content="All"/>
+                  <Button x:Name="W11None" Style="{StaticResource Small}" Content="None"/>
+                </StackPanel>
+              </DockPanel>
+              <ListBox x:Name="W11List" BorderBrush="#E5E7EB" ItemContainerStyle="{StaticResource ListRow}"
+                       ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <ListBox.ItemTemplate>
+                  <DataTemplate>
+                    <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay}" Cursor="Hand">
+                      <StackPanel Margin="4,0,0,0">
+                        <TextBlock Text="{Binding Name}" TextWrapping="Wrap"/>
+                        <TextBlock Text="{Binding Id}" Foreground="#9CA3AF" FontSize="11"/>
+                      </StackPanel>
                     </CheckBox>
                   </DataTemplate>
                 </ListBox.ItemTemplate>
@@ -683,10 +720,12 @@ $xaml.SelectNodes('//*[@*[local-name()="Name"]]') | ForEach-Object {
 
 $optItems   = New-Object 'System.Collections.ObjectModel.ObservableCollection[BloatBlasterGui.CheckItem]'
 $bloatItems = New-Object 'System.Collections.ObjectModel.ObservableCollection[BloatBlasterGui.CheckItem]'
+$w11Items   = New-Object 'System.Collections.ObjectModel.ObservableCollection[BloatBlasterGui.CheckItem]'
 $stepItems  = New-Object 'System.Collections.ObjectModel.ObservableCollection[BloatBlasterGui.StepItem]'
 $logItems   = New-Object 'System.Collections.ObjectModel.ObservableCollection[BloatBlasterGui.LogLine]'
 $ui.OptList.ItemsSource   = $optItems
 $ui.BloatList.ItemsSource = $bloatItems
+$ui.W11List.ItemsSource   = $w11Items
 $ui.StepChips.ItemsSource = $stepItems
 $ui.Console.ItemsSource   = $logItems
 foreach ($n in 1..10) { [void]$ui.UpdateCycles.Items.Add([int]$n) }
@@ -742,6 +781,13 @@ function Update-Summary {
     $ui.BloatCount.Text  = "$bloatSel of $($bloatItems.Count) will be removed"
     $ui.OptionalTab.Header = if ($optSel) { "Optional apps ($optSel)" } else { 'Optional apps' }
     $ui.BloatTab.Header    = "Bloatware ($bloatSel)"
+    $w11Sel = @($w11Items | Where-Object IsChecked).Count
+    $ui.W11Count.Text  = "$w11Sel of $($w11Items.Count) tweaks selected"
+    $ui.W11Tab.Header  = if ($ui.OptWin11Debloat.IsChecked) { "Win11Debloat ($w11Sel)" } else { 'Win11Debloat' }
+    if ($state.W11Version) {
+        $ui.W11Hint.Text = "Bundled version $($state.W11Version). $w11Sel tweak(s) selected on the Win11Debloat tab" +
+            $(if ($ui.OptWin11Debloat.IsChecked -and $w11Sel -eq 0) { ', so it will be skipped.' } else { '.' })
+    }
 
     $steps = @($StepDefs | Where-Object { Get-StepEnabled $_.Key })
     $ui.FooterText.Text = '{0} step{1}  |  {2} optional app{3}  |  {4} bloatware app{5}' -f `
@@ -877,6 +923,27 @@ function Update-McAfeeOption {
     if (-not $box.IsChecked) { $ui.OptMcAfeeClose.IsChecked = $false }
 }
 
+# Enables the Win11Debloat option when the script supports it and Vendors\Win11Debloat is present
+function Update-W11Option {
+    $box = $ui.OptWin11Debloat
+    $state.W11Version = $null
+    $w11Path = if ($state.Script) { Join-Path (Split-Path -Parent $state.Script.Path) 'Vendors\Win11Debloat\Win11Debloat.ps1' } else { $null }
+
+    if (-not ($state.Script -and $state.Script.SupportsW11 -and $state.Script.W11Catalog.Count)) {
+        $box.IsChecked = $false; $box.IsEnabled = $false
+        $ui.W11Hint.Text = "This version of the script doesn't support it."
+    }
+    elseif (-not (Test-Path -LiteralPath $w11Path -PathType Leaf)) {
+        $box.IsChecked = $false; $box.IsEnabled = $false
+        $ui.W11Hint.Text = 'Vendors\Win11Debloat\Win11Debloat.ps1 not found next to the script.'
+    }
+    else {
+        $box.IsEnabled = $true
+        $text = Get-Content -LiteralPath $w11Path -Raw
+        $state.W11Version = if ($text -match '\$script:Version\s*=\s*"([^"]+)"') { $Matches[1] } else { 'unknown' }
+    }
+}
+
 # Rebuilds the step chips as "pending" from the current checkboxes (not during or right after a run)
 function Reset-StepChips {
     if ($state.Running) { return }
@@ -950,6 +1017,10 @@ function Import-ScriptInfo {
     foreach ($b in $info.Bloatware) {
         $bloatItems.Add((New-Object BloatBlasterGui.CheckItem -Property @{ Name = $b; Id = $b; IsChecked = $true }))
     }
+    $w11Items.Clear()
+    foreach ($t in $info.W11Catalog) {
+        $w11Items.Add((New-Object BloatBlasterGui.CheckItem -Property @{ Name = $t.Name; Id = $t.Id; IsChecked = [bool]$t.Default }))
+    }
 
     $req = ($info.Required | ForEach-Object { $_.Name }) -join ', '
     $ui.RequiredText.Text = if ($req) { "Always installed: $req" } else { 'No required apps defined.' }
@@ -974,6 +1045,7 @@ function Import-ScriptInfo {
     Update-SacOption
     Update-VendorOption
     Update-McAfeeOption
+    Update-W11Option
     Update-PathStatus
     Update-StepSelection
 }
@@ -1150,6 +1222,11 @@ function Start-Setup {
            "Bloatware to remove: $($bloat.Count) app(s)`n`n"
     if ((Get-StepEnabled 'Office') -and $ui.OfficeStatus.Text -like "$([char]0x26A0)*") { $msg += "Note: Microsoft 365 files are missing, so that step will fail.`n" }
     if ((Get-StepEnabled 'Taskbar')) { $msg += "Note: Explorer will restart to reset the taskbar.`n" }
+    $w11Ids = @($w11Items | Where-Object IsChecked | ForEach-Object Id)
+    if (Get-StepEnabled 'Win11Debloat') {
+        $msg += if ($w11Ids.Count) { "Win11Debloat $($state.W11Version): $($w11Ids.Count) tweak(s). Explorer restarts during this step.`n" }
+                else { "Win11Debloat: no tweaks selected, so it will be skipped.`n" }
+    }
     if (Get-StepEnabled 'McAfee') {
         $msg += 'McAfee: remove apps and browser extensions' + $(if ($ui.OptMcAfeeClose.IsChecked) { ' (closes Chrome, Edge and Firefox; unsaved browser work is lost)' } else { '' }) + ".`n"
     }
@@ -1181,6 +1258,10 @@ function Start-Setup {
     if (Get-StepEnabled 'TimeZone')   { $parts += '-SetTimeZone' }
     if (Get-StepEnabled 'Office')     { $parts += '-InstallOffice' }
     if (Get-StepEnabled 'SmartAppControl') { $parts += '-DisableSmartAppControl' }
+    if ((Get-StepEnabled 'Win11Debloat') -and $w11Ids.Count) {
+        $parts += '-RunWin11Debloat'
+        $parts += '-Win11DebloatOptions ' + (ConvertTo-PSArrayLiteral $w11Ids)
+    }
     if (Get-StepEnabled 'McAfee')          { $parts += '-RemoveMcAfee'; if ($ui.OptMcAfeeClose.IsChecked) { $parts += '-McAfeeCloseBrowsers' } }
     if (Get-StepEnabled 'VendorBloat')     { $parts += '-RemoveVendorBloat' }
     if ($ui.OptVendorTool.IsChecked)       { $parts += '-InstallVendorTool' }
@@ -1282,6 +1363,17 @@ $ui.BloatList.AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickE
 $ui.OptClear.Add_Click({  foreach ($i in $optItems)   { $i.IsChecked = $false }; Update-Summary })
 $ui.BloatAll.Add_Click({  foreach ($i in $bloatItems) { $i.IsChecked = $true };  Update-Summary })
 $ui.BloatNone.Add_Click({ foreach ($i in $bloatItems) { $i.IsChecked = $false }; Update-Summary })
+
+$ui.W11List.AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent, $listClick)
+$ui.W11All.Add_Click({  foreach ($i in $w11Items) { $i.IsChecked = $true };  Update-Summary })
+$ui.W11None.Add_Click({ foreach ($i in $w11Items) { $i.IsChecked = $false }; Update-Summary })
+$ui.W11Defaults.Add_Click({
+    foreach ($i in $w11Items) {
+        $def = $state.Script.W11Catalog | Where-Object { $_.Id -eq $i.Id } | Select-Object -First 1
+        $i.IsChecked = [bool]$def.Default
+    }
+    Update-Summary
+})
 
 # Search filter for optional apps
 $optView = [System.Windows.Data.CollectionViewSource]::GetDefaultView($optItems)
