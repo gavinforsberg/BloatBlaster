@@ -10,10 +10,10 @@
     The app lists (optional software, required apps, bloatware) are read straight from the
     BloatBlaster script, so editing the lists in the script is all that's needed.
 
-    Put this file next to BloatBlaster_Refactor.ps1 (or BloatBlaster_MSP.ps1) and launch it
+    Keep this file in the GUI folder below BloatBlaster.ps1 (the repo layout) and launch it
     with BloatBlaster_GUI.cmd, or:
-        powershell.exe -ExecutionPolicy Bypass -File .\BloatBlaster_GUI.ps1
-    It re-launches itself elevated if needed.
+        powershell.exe -ExecutionPolicy Bypass -File .\GUI\BloatBlaster_GUI.ps1
+    It re-launches itself elevated if needed. Use -ScriptPath to point at another copy.
 
 .PARAMETER ScriptPath
     Path to the BloatBlaster script. Defaults to the first BloatBlaster script found next to this file.
@@ -171,15 +171,20 @@ namespace BloatBlasterGui {
 
 #region ---------- Script discovery and parsing ----------
 
+# Looks for the setup script in the repo root (parent of GUI\) first, then next to this file.
+# Never returns this GUI file itself, whatever it is named.
 function Find-BloatBlasterScript {
-    $here = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-    foreach ($name in 'BloatBlaster_Refactor.ps1', 'BloatBlaster_MSP.ps1', 'BloatBlaster_STABLE.ps1', 'BloatBlaster.ps1') {
-        $p = Join-Path $here $name
-        if (Test-Path -LiteralPath $p) { return $p }
+    $here   = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+    $parent = Split-Path -Parent $here
+    $self   = if ($PSCommandPath) { [IO.Path]::GetFullPath($PSCommandPath) } else { '' }
+    $dirs   = @($parent, $here) | Where-Object { $_ }
+
+    foreach ($dir in $dirs) {
+        foreach ($name in 'BloatBlaster.ps1', 'BloatBlaster_Refactor.ps1', 'BloatBlaster_MSP.ps1') {
+            $p = Join-Path $dir $name
+            if ((Test-Path -LiteralPath $p -PathType Leaf) -and [IO.Path]::GetFullPath($p) -ne $self) { return $p }
+        }
     }
-    $any = Get-ChildItem -Path $here -Filter 'BloatBlaster*.ps1' -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike '*GUI*' } | Select-Object -First 1
-    if ($any) { return $any.FullName }
     return $null
 }
 
@@ -797,7 +802,7 @@ function Import-ScriptInfo {
 
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         $ui.ScriptStatus.Text = "$([char]0x26A0) Script not found."; $ui.ScriptStatus.Foreground = '#B91C1C'
-        Show-Banner 'BloatBlaster script not found. Put this GUI next to BloatBlaster_Refactor.ps1, or pick the script on the Paths tab.'
+        Show-Banner 'BloatBlaster script not found. Keep the GUI folder next to BloatBlaster.ps1, or pick the script on the Paths tab.'
         Update-Summary; return
     }
 
@@ -829,7 +834,7 @@ function Import-ScriptInfo {
     $ui.ScriptStatus.Foreground = '#047857'
 
     if (-not $info.SupportsGui) {
-        Show-Banner "This version of $(Split-Path -Leaf $Path) has no -Unattended / -SkipStep parameters, so the GUI can't drive it. Use the updated BloatBlaster_Refactor.ps1."
+        Show-Banner "This version of $(Split-Path -Leaf $Path) has no -Unattended / -SkipStep parameters, so the GUI can't drive it. Use the current BloatBlaster.ps1."
     }
     elseif (-not $isAdmin) {
         Show-Banner 'Preview mode: not running as administrator, so Run setup is disabled.'

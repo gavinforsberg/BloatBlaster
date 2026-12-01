@@ -18,7 +18,12 @@
     A transcript is written to C:\Installs (see -LogFolder).
 
 .EXAMPLE
-    .\BloatBlaster_MSP.ps1
+    .\BloatBlaster.ps1
+    Console mode: asks the setup questions, then runs unattended.
+
+.EXAMPLE
+    .\BloatBlaster.ps1 -Unattended -OptionalAppIds 7zip.7zip, Zoom.Zoom -SetTimeZone -SkipStep DiskCleanup
+    No questions; options come from parameters. This is how GUI\BloatBlaster_GUI.cmd runs it.
 #>
 [CmdletBinding()]
 param (
