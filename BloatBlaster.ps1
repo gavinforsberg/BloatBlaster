@@ -15,7 +15,8 @@
     (not SYSTEM). Per-user settings (taskbar pins, startup apps, Copilot button) apply to
     the account running the script, so run it as the end user's account where possible.
 
-    A transcript is written to C:\Installs (see -LogFolder).
+    All logs (transcript, brand / McAfee / Win11Debloat logs, MSI logs) are written to
+    C:\Installs\BloatBlaster_Logs (see -LogFolder).
 
 .EXAMPLE
     .\BloatBlaster.ps1
@@ -55,17 +56,20 @@ param (
         'Microsoft.XboxGamingOverlay',
         'Microsoft.XboxIdentityProvider',
         'Microsoft.XboxSpeechToTextOverlay',
+        'PricelinePartnerNetwork.Booking.comBigsavingsonhot',
         'SpotifyAB.SpotifyMusic'
     ),
 
-    # Transcript and MSI logs go here
-    [string]$LogFolder = 'C:\Installs',
+    # Every log goes here: the transcript, brand / McAfee / Win11Debloat logs and MSI logs.
+    # Created if missing.
+    [string]$LogFolder = 'C:\Installs\BloatBlaster_Logs',
 
     # Office Deployment Tool folder (setup.exe + config XML)
     [string]$OfficeFolder = 'C:\Installs\Office 365 Business Premium - Offline',
     [string]$OfficeConfigFile = 'General M365 Business.xml',
 
-    # Folder of agent MSIs. Defaults to .\agents next to the script.
+    # Folder of agent MSIs. If not given: .\agents next to the script, then the folder
+    # above the script (e.g. C:\Installs\agents), then C:\Installs\agents.
     [string]$AgentsFolder,
 
     [ValidateRange(1, 10)]
@@ -125,6 +129,7 @@ param (
 
 $script:ExitCode       = 0
 $script:RebootRequired = $false
+$script:McAfeeWpsUninstaller = $null
 $script:WinGetPath     = $null
 $ProgressPreference    = 'SilentlyContinue'   # Appx cmdlets run much faster without progress bars
 
@@ -151,6 +156,7 @@ $OptionalSoftware = @(
     @{ Name = 'CrystalDiskInfo';      Id = 'CrystalDewWorld.CrystalDiskInfo.KureiKeiEdition' }
     @{ Name = 'Dell Command Update';      Id = 'Dell.CommandUpdate' }
     @{ Name = 'Dropbox';              Id = 'Dropbox.Dropbox' }
+    @{ Name = 'DuckDuckGo';           Id = 'DuckDuckGo.DesktopBrowser' }
     @{ Name = 'Eraser';               Id = 'Eraser.Eraser' }
     @{ Name = 'Git';                  Id = 'Git.Git' }
     @{ Name = 'Google Earth Pro';     Id = 'Google.EarthPro' }
@@ -191,6 +197,17 @@ $VendorCatalog = @{
     Lenovo = @{ Name = 'Lenovo'; Match = '^Lenovo';                   Script = 'Remove-Lenovo-Bloatware.ps1'; ToolName = 'Lenovo System Update'; ToolId = 'Lenovo.SystemUpdate'; KeepToolSwitch = '' }
 }
 
+# OEM promo shortcuts in the Start menu (regex on the shortcut name, case-insensitive). These are
+# .lnk/.url links, not installed apps, so they don't show in Installed apps.
+$StartMenuPromos = @(
+    '^Adobe Offers?$'
+    '^Booking\.com'
+    '^Child Safety (and|&) Learning'
+    '^Dropbox (Promotion|25 GB|OEM)$'
+    '^Get Dropbox$'
+    '^Find My HP'
+)
+
 # Win11Debloat tweaks BloatBlaster offers. Id is the Win11Debloat parameter, Name is its own label.
 # Left out on purpose: app removal and Fast Startup (BloatBlaster does those itself), and settings
 # that hurt end users (notifications, location, Find My Device).
@@ -212,6 +229,8 @@ $Win11DebloatCatalog = @(
     @{ Id = 'DisableDeviceAutoAppDownload';   Name = 'Prevent Windows from auto-installing device companion apps';  Default = $true }
     @{ Id = 'DisableWidgets';                 Name = 'Disable widgets on the taskbar & lock screen';                Default = $true }
     @{ Id = 'HideChat';                       Name = 'Hide Chat (meet now) icon on the taskbar';                    Default = $true }
+    # Clears OEM pinned placeholders (Booking.com, Adobe Offers...) that aren't real shortcuts or apps
+    @{ Id = 'ClearStartAllUsers';             Name = 'Remove all pinned apps from the start menu (all users)';      Default = $true }
     @{ Id = 'ShowKnownFileExt';               Name = 'Show file extensions for known file types';                   Default = $false }
     @{ Id = 'DisableStartRecommended';        Name = 'Hide recommended section in the start menu';                  Default = $false }
     @{ Id = 'DisableStartPhoneLink';          Name = 'Disable Phone Link integration in the start menu';            Default = $false }
@@ -684,6 +703,7 @@ function Remove-Bloatware {
     }
 
     Remove-DropboxPromotion
+    Remove-StartMenuPromo
 
     Write-Host "`nApplication removal summary" -ForegroundColor Cyan
     $results | Sort-Object App | Format-Table -AutoSize | Out-Host
@@ -786,6 +806,69 @@ function Remove-DropboxPromotion {
     }
     finally {
         if ($shell) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+    }
+}
+
+# Folders searched for promo shortcuts: all-users and every profile's Start menu (incl. Default)
+# and the public desktop
+function Get-StartMenuPromoRoot {
+    $roots = New-Object System.Collections.Generic.List[string]
+    $roots.Add((Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'))
+    $roots.Add((Join-Path $env:PUBLIC 'Desktop'))
+    $profileRoot = Split-Path -Parent $env:PUBLIC
+    Get-ChildItem -LiteralPath $profileRoot -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+        ForEach-Object {
+            $p = Join-Path $_.FullName 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs'
+            if ([IO.Directory]::Exists($p)) { $roots.Add($p) }
+        }
+    @($roots | Select-Object -Unique)
+}
+
+# Deletes OEM promo shortcuts (.lnk / .url) whose name matches $StartMenuPromos, plus folders
+# left empty. Then lists any matching Start entries still there, with their AppID, for review.
+function Remove-StartMenuPromo {
+    param(
+        [string[]]$Roots = (Get-StartMenuPromoRoot),
+        [string[]]$Patterns = $StartMenuPromos
+    )
+
+    Write-Host "`nChecking Start menu promotions..." -ForegroundColor Cyan
+    $removed = 0
+    foreach ($root in $Roots) {
+        if (-not [IO.Directory]::Exists($root)) { continue }
+        # (-Include is ignored with -LiteralPath in PS 5.1, so filter the extension here)
+        $files = @(Get-ChildItem -LiteralPath $root -Recurse -Force -File -ErrorAction SilentlyContinue |
+                   Where-Object { $_.Extension -in '.lnk', '.url', '.website' })
+        foreach ($file in $files) {
+            $hit = $Patterns | Where-Object { $file.BaseName -match $_ } | Select-Object -First 1
+            if (-not $hit) { continue }
+            try {
+                Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
+                $removed++
+                Write-Host "  Removed: $($file.FullName)" -ForegroundColor Green
+                # Remove the folder too if that left it empty (never the root itself)
+                $dir = $file.Directory
+                while ($dir -and $dir.FullName.TrimEnd('\') -ine $root.TrimEnd('\') -and
+                       $dir.FullName.StartsWith($root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -and
+                       -not (Get-ChildItem -LiteralPath $dir.FullName -Force -ErrorAction SilentlyContinue)) {
+                    Remove-Item -LiteralPath $dir.FullName -Force -ErrorAction SilentlyContinue
+                    Write-Host "  Removed empty folder: $($dir.FullName)" -ForegroundColor Green
+                    $dir = $dir.Parent
+                }
+            }
+            catch { Write-Warning "  Could not remove $($file.FullName): $($_.Exception.Message)" }
+        }
+    }
+    if (-not $removed) { Write-Host '  No promo shortcuts found.' -ForegroundColor DarkGray }
+
+    # Whatever still shows up is probably a pinned placeholder (Win11Debloat's ClearStartAllUsers
+    # removes those) or a Store app; the AppID says which.
+    if (Get-Command Get-StartApps -ErrorAction SilentlyContinue) {
+        $left = @(Get-StartApps -ErrorAction SilentlyContinue | Where-Object { $n = $_.Name; $Patterns | Where-Object { $n -match $_ } })
+        foreach ($app in $left) {
+            Write-Warning "  Still in Start: '$($app.Name)' (AppID: $($app.AppID))"
+        }
     }
 }
 
@@ -1120,9 +1203,78 @@ function Invoke-McAfeeRemoval {
     & (Join-Path $PSHOME 'powershell.exe') @psArgs | Out-Host
     $code = $LASTEXITCODE
 
-    if ($code -eq 0) { Write-Host '  McAfee removal verified.' -ForegroundColor Green }
+    if ($code -eq 0) { Write-Host '  McAfee removal verified.' -ForegroundColor Green; return }
+
+    # The McAfee suite on new consumer PCs (WPS, "McAfee" in Installed apps) has no silent
+    # uninstall, so the cleanup script leaves it and everything it shares. Open McAfee's own
+    # uninstaller at the end of setup instead.
+    $wps = Get-McAfeeWpsUninstaller
+    if ($wps) {
+        $script:McAfeeWpsUninstaller = $wps
+        Set-Failure (("McAfee {0} (WPS suite) has no silent uninstall, so it is still installed. Its uninstaller opens at the end of setup; " +
+                      "finish it, restart, then run Vendors\{1} again to remove the leftovers.") -f $wps.Version, $McAfeeScriptName)
+    }
     else {
-        Set-Failure "$McAfeeScriptName exited with code $code. Some McAfee items remain or need a restart; see the REMAINING / NOT COMPLETED lines above or $mcafeeLog."
+        Set-Failure "$McAfeeScriptName exited with code $code. Some McAfee items remain or need a restart; see the REMAINING lines above or $mcafeeLog."
+    }
+}
+
+# Registered uninstaller of the McAfee WPS suite, or $null. Only returns one that lives under
+# Program Files\McAfee and is signed by McAfee, since it is started elevated.
+function Get-McAfeeWpsUninstaller {
+    param(
+        [string[]]$UninstallKeys = @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'),
+        [string]$AllowedRoot = (Join-Path $env:ProgramFiles 'McAfee'),
+        [string]$SignerPattern = 'McAfee'
+    )
+
+    foreach ($key in $UninstallKeys) {
+        if (-not (Test-Path -LiteralPath $key)) { continue }
+        foreach ($entry in Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue) {
+            $p = Get-ItemProperty -LiteralPath $entry.PSPath -ErrorAction SilentlyContinue
+            if (-not $p -or -not $p.UninstallString) { continue }
+            $cmd = [string]$p.UninstallString
+            if ($entry.PSChildName -ine 'McAfee.wps' -and $cmd -notmatch '(?i)\\McAfee\\wps\\') { continue }
+
+            if ($cmd -match '^\s*"([^"]+\.exe)"\s*(.*)$' -or $cmd -match '^\s*(.+?\.exe)(?:\s+(.*))?$') {
+                $exe = [Environment]::ExpandEnvironmentVariables($Matches[1])
+                $arg = [string]$Matches[2]
+            }
+            else { Write-Warning "  McAfee uninstall command not recognised: $cmd"; continue }
+
+            $full = try { [IO.Path]::GetFullPath($exe) } catch { '' }
+            if (-not $full -or -not $full.StartsWith($AllowedRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or
+                -not (Test-Path -LiteralPath $full -PathType Leaf)) {
+                Write-Warning "  McAfee uninstaller not found or outside $AllowedRoot`: $exe"
+                continue
+            }
+            $sig = Get-AuthenticodeSignature -LiteralPath $full
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch $SignerPattern) {
+                Write-Warning "  McAfee uninstaller signature could not be verified: $full"
+                continue
+            }
+            return [pscustomobject]@{ Name = [string]$p.DisplayName; Version = [string]$p.DisplayVersion; Exe = $full; Arguments = $arg }
+        }
+    }
+    $null
+}
+
+# Opens the McAfee uninstaller found by Invoke-McAfeeRemoval (doesn't wait; the tech clicks through it)
+function Start-McAfeeWpsUninstaller {
+    param($Uninstaller)
+
+    Write-Section 'McAfee uninstall (manual)'
+    Write-Host "  Opening the McAfee uninstaller: `"$($Uninstaller.Exe)`" $($Uninstaller.Arguments)"
+    try {
+        if ($Uninstaller.Arguments) { Start-Process -FilePath $Uninstaller.Exe -ArgumentList $Uninstaller.Arguments -ErrorAction Stop | Out-Null }
+        else                        { Start-Process -FilePath $Uninstaller.Exe -ErrorAction Stop | Out-Null }
+        Write-Host '  Finish the McAfee uninstall in its window, restart the PC, then run' -ForegroundColor Yellow
+        Write-Host "  Vendors\$McAfeeScriptName again to remove the leftover McAfee services, tasks and folders." -ForegroundColor Yellow
+    }
+    catch {
+        Write-Warning "  Could not open the McAfee uninstaller: $($_.Exception.Message). Uninstall McAfee from Settings > Apps > Installed apps."
     }
 }
 
@@ -1249,25 +1401,112 @@ function Disable-SmartAppControl {
 
 #region ---------- Disk Cleanup / restore point ----------
 
+# Disk Cleanup is done directly instead of with cleanmgr /sagerun, which can sit at 100%
+# until someone moves the mouse (it hit the old 30-minute limit on real PCs).
+# Never touches Downloads, Documents or other user files.
+
+# Folders whose contents are deleted: Windows temp, every profile's temp, Windows Error Reporting queues
+function Get-DiskCleanupFolder {
+    $folders = New-Object System.Collections.Generic.List[string]
+    $folders.Add((Join-Path $env:SystemRoot 'Temp'))
+    $profileRoot = Split-Path -Parent $env:PUBLIC   # C:\Users
+    Get-ChildItem -LiteralPath $profileRoot -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+        ForEach-Object {
+            $t = Join-Path $_.FullName 'AppData\Local\Temp'
+            # (Test-Path ignores -ErrorAction on access-denied profiles in PS 5.1)
+            if ([IO.Directory]::Exists($t)) { $folders.Add($t) }
+        }
+    foreach ($w in 'ReportArchive', 'ReportQueue') {
+        $folders.Add((Join-Path $env:ProgramData "Microsoft\Windows\WER\$w"))
+    }
+    @($folders)
+}
+
+# Deletes what it can inside a folder (files in use are skipped). Returns bytes freed.
+function Clear-FolderContent {
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return [long]0 }
+    $sizeOf = {
+        $sum = (Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue |
+                Measure-Object -Property Length -Sum).Sum
+        if ($sum) { [long]$sum } else { [long]0 }
+    }
+    $before = & $sizeOf
+    Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        # Don't follow junctions out of the folder
+        if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            try { [IO.Directory]::Delete($_.FullName) } catch { }   # removes the link only
+        }
+        else {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } 2>$null
+    $freed = $before - (& $sizeOf)
+    if ($freed -lt 0) { [long]0 } else { [long]$freed }
+}
+
+# Windows Update component cleanup (what Disk Cleanup calls "Windows Update Cleanup").
+# Waits up to TimeoutMinutes; DISM is left running if it takes longer (stopping it mid-way isn't safe).
+function Invoke-ComponentCleanup {
+    param(
+        [double]$TimeoutMinutes = 20,
+        [string]$FilePath = (Join-Path $env:SystemRoot 'System32\Dism.exe'),
+        [string]$Arguments = '/Online /Cleanup-Image /StartComponentCleanup /Quiet /NoRestart'
+    )
+
+    Write-Host "  Windows Update cleanup (DISM, up to $TimeoutMinutes minutes)..."
+    $proc = Start-Process -FilePath $FilePath -ArgumentList $Arguments -WindowStyle Hidden -PassThru
+    if (-not $proc.WaitForExit([int]($TimeoutMinutes * 60 * 1000))) {
+        Write-Warning "  DISM is still cleaning up after $TimeoutMinutes minutes. It keeps running in the background; setup continues."
+        return
+    }
+    switch ($proc.ExitCode) {
+        0       { Write-Host '  Windows Update cleanup done.' }
+        3010    { Write-Host '  Windows Update cleanup done (finishes after a restart).'; $script:RebootRequired = $true }
+        default { Write-Warning "  DISM component cleanup exited with code $($proc.ExitCode). Not critical; setup continues." }
+    }
+}
+
 function Invoke-DiskCleanup {
+    param([double]$DismTimeoutMinutes = 20)
+
     Write-Section 'Disk Cleanup'
 
-    # /sagerun:1 only cleans categories flagged with StateFlags0001, so set them here.
-    # DownloadsFolder is skipped so user downloads are never deleted.
-    $caches = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches'
-    Get-ChildItem -Path $caches -ErrorAction SilentlyContinue |
-        Where-Object { $_.PSChildName -ne 'DownloadsFolder' } |
-        ForEach-Object {
-            New-ItemProperty -Path $_.PSPath -Name 'StateFlags0001' -Value 2 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
-        }
+    $drive = Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':')) -ErrorAction SilentlyContinue
+    $freeBefore = if ($drive) { $drive.Free } else { 0 }
 
-    Write-Host 'Running Disk Cleanup (up to 30 minutes)...'
-    $proc = Start-Process cleanmgr.exe -ArgumentList '/sagerun:1' -PassThru
-    if ($proc.WaitForExit(30 * 60 * 1000)) {
-        Write-Host 'Disk Cleanup complete.' -ForegroundColor Green
+    $total = [long]0
+    foreach ($folder in Get-DiskCleanupFolder) {
+        $freed = Clear-FolderContent -Path $folder
+        $total += $freed
+        if ($freed -gt 0) { Write-Host ('  {0}: {1:N0} MB' -f $folder, ($freed / 1MB)) }
+    }
+    Write-Host ('  Temp and error-report files: {0:N0} MB freed (files in use are skipped).' -f ($total / 1MB))
+
+    if (Get-Command Delete-DeliveryOptimizationCache -ErrorAction SilentlyContinue) {
+        try {
+            Delete-DeliveryOptimizationCache -Force -ErrorAction Stop | Out-Null
+            Write-Host '  Delivery Optimization cache cleared.'
+        }
+        catch { Write-Host "  Delivery Optimization cache not cleared: $($_.Exception.Message)" -ForegroundColor DarkGray }
+    }
+
+    try {
+        Clear-RecycleBin -Force -ErrorAction Stop
+        Write-Host '  Recycle Bin emptied.'
+    }
+    catch { Write-Host '  Recycle Bin already empty.' -ForegroundColor DarkGray }
+
+    Invoke-ComponentCleanup -TimeoutMinutes $DismTimeoutMinutes
+
+    $drive = Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':')) -ErrorAction SilentlyContinue
+    if ($drive -and $freeBefore) {
+        Write-Host ('Disk Cleanup complete. Free space on {0}: {1:N1} GB (was {2:N1} GB).' -f $env:SystemDrive, ($drive.Free / 1GB), ($freeBefore / 1GB)) -ForegroundColor Green
     }
     else {
-        Write-Warning 'Disk Cleanup is still running after 30 minutes. Continuing without waiting.'
+        Write-Host 'Disk Cleanup complete.' -ForegroundColor Green
     }
 }
 
@@ -1347,15 +1586,49 @@ function Test-MsiProductInstalled {
     return $false
 }
 
+# Places an agents folder is looked for when -AgentsFolder isn't given, in order:
+# next to the script, the folder above it (C:\Installs\agents when the GitHub download is
+# extracted to C:\Installs\BloatBlaster-main), then C:\Installs\agents.
+function Get-AgentsFolderCandidate {
+    $base = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+    $list = New-Object System.Collections.Generic.List[string]
+    $paths = @(
+        (Join-Path $base 'agents'),
+        $(if (Split-Path $base -Parent) { Join-Path (Split-Path $base -Parent) 'agents' }),
+        'C:\Installs\agents'
+    )
+    foreach ($p in $paths) {
+        if (-not $p) { continue }
+        $full = [IO.Path]::GetFullPath($p).TrimEnd('\')
+        if (-not ($list | Where-Object { $_ -ieq $full })) { $list.Add($full) }
+    }
+    @($list)
+}
+
+# First candidate that exists; the first candidate otherwise (Install-Agent then lists all of them)
+function Resolve-AgentsFolder {
+    $candidates = @(Get-AgentsFolderCandidate)
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c -PathType Container) { return $c }
+    }
+    $candidates[0]
+}
+
 function Install-Agent {
     param([string]$Folder)
 
     Write-Section 'Management agents'
 
-    if (-not (Test-Path $Folder)) {
-        Write-Warning "Agents folder not found at $Folder. Skipping agent installation."
+    if (-not (Test-Path -LiteralPath $Folder -PathType Container)) {
+        if ($script:AgentsFolderGiven) {
+            Write-Warning "Agents folder not found at $Folder. Skipping agent installation."
+        }
+        else {
+            Write-Warning "No agents folder found. Looked in: $((Get-AgentsFolderCandidate) -join '; '). Skipping agent installation."
+        }
         return
     }
+    Write-Host "  Agents folder: $Folder"
 
     $msiFiles = @(Get-ChildItem -Path $Folder -Filter *.msi -File)
     if ($msiFiles.Count -eq 0) {
@@ -1429,9 +1702,9 @@ function Install-Office {
 
 Assert-SupportedContext
 
+$script:AgentsFolderGiven = [bool]$AgentsFolder
 if (-not $AgentsFolder) {
-    $base = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-    $AgentsFolder = Join-Path $base 'agents'
+    $AgentsFolder = Resolve-AgentsFolder
 }
 
 if (-not $VendorScriptsFolder) {
@@ -1590,6 +1863,9 @@ try {
 
     if ($doOffice) { Install-Office -Folder $OfficeFolder -ConfigFile $OfficeConfigFile }
     else           { Write-Host "`nMicrosoft 365 not installed." }
+
+    # Last, so its window and any restart prompt don't interrupt the rest of setup
+    if ($script:McAfeeWpsUninstaller) { Start-McAfeeWpsUninstaller -Uninstaller $script:McAfeeWpsUninstaller }
 }
 catch {
     Set-Failure "Unexpected error: $($_.Exception.Message)"

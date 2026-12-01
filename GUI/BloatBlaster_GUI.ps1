@@ -173,6 +173,22 @@ namespace BloatBlasterGui {
 
 # Looks for the setup script in the repo root (parent of GUI\) first, then next to this file.
 # Never returns this GUI file itself, whatever it is named.
+# Same search order as BloatBlaster.ps1: .\agents next to the script, the folder above it
+# (C:\Installs\agents when the download is in C:\Installs\BloatBlaster-main), then C:\Installs\agents.
+# Returns the first that exists, else the first candidate.
+function Find-AgentsFolder {
+    param([string]$ScriptPath)
+    $dir = Split-Path -Parent $ScriptPath
+    $candidates = @((Join-Path $dir 'agents'))
+    $parent = Split-Path -Parent $dir
+    if ($parent) { $candidates += Join-Path $parent 'agents' }
+    $candidates += 'C:\Installs\agents'
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c -PathType Container) { return $c }
+    }
+    $candidates[0]
+}
+
 function Find-BloatBlasterScript {
     $here   = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
     $parent = Split-Path -Parent $here
@@ -457,7 +473,7 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                 </CheckBox>
                 <CheckBox x:Name="StepDiskCleanup" Style="{StaticResource StepBox}" IsChecked="True">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Disk Cleanup" FontWeight="SemiBold"/>
-                    <TextBlock Style="{StaticResource Hint}" Text="All categories except Downloads. Up to 30 minutes."/></StackPanel>
+                    <TextBlock Style="{StaticResource Hint}" Text="Temp files, error reports, update caches, Recycle Bin. Never Downloads."/></StackPanel>
                 </CheckBox>
                 <CheckBox x:Name="StepRestorePoint" Style="{StaticResource StepBox}" IsChecked="True">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Create restore point" FontWeight="SemiBold"/>
@@ -1028,7 +1044,7 @@ function Import-ScriptInfo {
     if ($info.LogFolder)        { $ui.LogBox.Text       = $info.LogFolder }
     if ($info.OfficeFolder)     { $ui.OfficeBox.Text    = $info.OfficeFolder }
     if ($info.OfficeConfigFile) { $ui.OfficeXmlBox.Text = $info.OfficeConfigFile }
-    $ui.AgentsBox.Text = Join-Path (Split-Path -Parent $Path) 'agents'
+    $ui.AgentsBox.Text = Find-AgentsFolder -ScriptPath $Path
     $ui.UpdateCycles.SelectedItem = if ($info.MaxUpdateCycles) { [int]$info.MaxUpdateCycles } else { 5 }
 
     $ui.ScriptStatus.Text = "$([char]0x2714) $($info.Optional.Count) optional apps, $($info.Required.Count) required, $($info.Bloatware.Count) bloatware entries."

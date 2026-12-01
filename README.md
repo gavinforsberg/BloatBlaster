@@ -5,7 +5,9 @@ Automated process to prep computers for customer delivery.
 
 - Verifies/repairs WinGet (App Installer)
 - Runs Windows Update until current or a reboot is needed
-- Removes bloatware (exact AppX package names) and Dropbox promotions
+- Removes bloatware (exact AppX package names), Dropbox promotions and OEM promo shortcuts in
+  the Start menu (Booking.com, Adobe Offers, Child Safety and Learning, Find My HP...; see
+  `$StartMenuPromos`)
 - Optionally removes McAfee apps, Store packages and McAfee browser extensions (Chrome, Edge, Firefox)
 - Detects Dell / HP / Lenovo and optionally runs that brand's cleanup script and installs its
   driver/update tool (Dell Command Update, HP Image Assistant, Lenovo System Update)
@@ -15,12 +17,18 @@ Automated process to prep computers for customer delivery.
 - Disables Teams, Edge, OneDrive, Webex and Copilot at startup
 - Optionally runs the bundled Win11Debloat for AI, telemetry, ads and UI tweaks
 - Optionally resets taskbar pins and sets the time zone to Central
-- Runs Disk Cleanup (never touches Downloads)
+- Disk Cleanup: empties Windows and user temp folders, error reports, the Delivery Optimization
+  cache and the Recycle Bin, then runs DISM component cleanup (up to 20 minutes). Never touches
+  Downloads or other user files. (It no longer uses `cleanmgr /sagerun`, which can sit at 100%
+  until someone moves the mouse.)
 - Creates a restore point named 'Initial Setup'
-- Installs management agent MSIs from the `agents` folder
+- Installs management agent MSIs from the `agents` folder. Without `-AgentsFolder` it looks for
+  `agents` next to the script, then in the folder above it (so `C:\Installs\agents` is found when
+  the GitHub download is extracted to `C:\Installs\BloatBlaster-main`), then `C:\Installs\agents`.
 - Optionally installs Microsoft 365 with the Office Deployment Tool
 
-A transcript is written to `C:\Installs`.
+All logs (transcript, brand / McAfee / Win11Debloat logs and MSI logs) go to
+`C:\Installs\BloatBlaster_Logs`, which is created if missing (`-LogFolder` to change it).
 
 ## Layout
 
@@ -78,7 +86,7 @@ DiskCleanup, RestorePoint, Agents). Paths: `-LogFolder`, `-AgentsFolder`, `-Offi
 
 The brand is read from the PC (`Win32_ComputerSystem.Manufacturer`). HPE servers are not treated
 as HP. The brand cleanup runs right after the main bloatware removal, in its own PowerShell
-process, and logs to `C:\Installs\<Brand>_Bloatware_Removal.log`. The driver tool installs with
+process, and logs to `C:\Installs\BloatBlaster_Logs\<Brand>_Bloatware_Removal.log`. The driver tool installs with
 the other apps, after the cleanup. On Dell, `-KeepDellCommandUpdate` is passed to the cleanup
 script whenever Dell Command Update is being installed, so the cleanup doesn't remove it.
 
@@ -88,12 +96,17 @@ Brands, scripts and tools are listed in `$VendorCatalog` in `BloatBlaster.ps1`.
 
 `-RemoveMcAfee` runs `Vendors\Remove_McAfee_ConsumerExtras.ps1` in its own PowerShell process,
 after the main bloatware removal and before the brand cleanup (the brand scripts also target
-McAfee but can't remove it silently). It logs to `C:\Installs\McAfee_Removal.log`.
+McAfee but can't remove it silently). It logs to `C:\Installs\BloatBlaster_Logs\McAfee_Removal.log`.
 
 - It removes McAfee apps it can uninstall silently, Store packages, and McAfee browser extensions,
-  and sets browser policies so WebAdvisor doesn't come back. Anything it can't remove (for example
-  the Total Protection suite without a silent uninstaller) is listed as REMAINING and the step is
-  marked with a warning.
+  and sets browser policies so WebAdvisor doesn't come back. Anything it can't remove is listed as
+  REMAINING and the step is marked with a warning.
+- The McAfee suite preinstalled on consumer PCs (WPS, shown as "McAfee" in Installed apps,
+  uninstalled by `C:\Program Files\McAfee\wps\<version>\mc-update.exe /uninstall`) has no
+  supported silent uninstall. When it's still there, BloatBlaster opens that uninstaller at the
+  very end of setup (after checking it is McAfee-signed and under `Program Files\McAfee`). Click
+  through it, restart, then run `Vendors\Remove_McAfee_ConsumerExtras.ps1` again to remove the
+  leftover services, tasks and folders.
 - Extension files can only be removed while the browsers are closed. `-McAfeeCloseBrowsers` closes
   Chrome, Edge and Firefox first (unsaved browser work is lost); without it, extension removal
   finishes after the next browser restart.
@@ -105,12 +118,15 @@ McAfee but can't remove it silently). It logs to `C:\Installs\McAfee_Removal.log
 [Win11Debloat](https://github.com/Raphire/Win11Debloat) (MIT licence) is bundled unchanged in
 `Vendors\Win11Debloat` (release 2026.07.11), so every tech runs the same tested version and
 nothing is downloaded at setup time. `-RunWin11Debloat` runs it silently in its own PowerShell
-process after the startup-apps step, logging to `C:\Installs\Win11Debloat.log`.
+process after the startup-apps step, logging to `C:\Installs\BloatBlaster_Logs\Win11Debloat.log`.
 
 - Only the tweaks in `$Win11DebloatCatalog` in `BloatBlaster.ps1` are offered (AI features,
   telemetry, ads and suggestions, widgets, a few UI options). `Default = $true` entries are used
   unless `-Win11DebloatOptions` lists others; the GUI shows them as a checklist on the
   Win11Debloat tab. App removal and Fast Startup are left to BloatBlaster.
+- `ClearStartAllUsers` (on by default) removes every pinned Start app for all users and new
+  profiles. This is what clears OEM pinned placeholders such as Booking.com or Adobe Offers that
+  aren't real shortcuts. Untick it to keep the Start pins.
 - Per-user tweaks apply to the account running setup. Win11Debloat restarts Explorer at the end.
 - Its registry backups, logs and saved settings land in `Vendors\Win11Debloat` and are ignored
   by git (its own `.gitignore`).
