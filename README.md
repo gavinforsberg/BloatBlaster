@@ -6,6 +6,7 @@ Automated process to prep computers for customer delivery.
 - Verifies/repairs WinGet (App Installer)
 - Runs Windows Update until current or a reboot is needed
 - Removes bloatware (exact AppX package names) and Dropbox promotions
+- Optionally removes McAfee apps, Store packages and McAfee browser extensions (Chrome, Edge, Firefox)
 - Detects Dell / HP / Lenovo and optionally runs that brand's cleanup script and installs its
   driver/update tool (Dell Command Update, HP Image Assistant, Lenovo System Update)
 - Optionally turns off Smart App Control
@@ -25,8 +26,9 @@ A transcript is written to `C:\Installs`.
 ```
 BloatBlaster.ps1              The setup script (the only copy). Runs with or without the GUI.
 agents\                       Agent MSIs to install (not in the repo; add them on the tech's copy)
-Vendors\                      Brand cleanup scripts: Remove-Dell/HP/Lenovo-Bloatware.ps1
-                              (can also be run on their own, e.g. through RMM)
+Vendors\                      Cleanup scripts: Remove-Dell/HP/Lenovo-Bloatware.ps1 and
+                              Remove_McAfee_ConsumerExtras.ps1 (each can also be run on its
+                              own, e.g. through RMM)
 GUI\BloatBlaster_GUI.cmd      Double-click to start the GUI
 GUI\BloatBlaster_GUI.ps1      The GUI (reads its app lists from ..\BloatBlaster.ps1)
 Versions\                     Older versions, including BloatBlaster_CLI_STABLE.ps1 (last field-tested
@@ -55,7 +57,8 @@ Set-ExecutionPolicy -Scope Process Bypass
 ```
 
 It asks its questions up front (optional apps, taskbar, time zone, Microsoft 365, Smart App Control,
-and on a Dell/HP/Lenovo PC the brand cleanup and driver tool), then runs unattended.
+on a Dell/HP/Lenovo PC the brand cleanup and driver tool, and McAfee removal when McAfee is
+installed), then runs unattended.
 
 To skip the questions entirely, pass the answers as parameters:
 
@@ -64,7 +67,7 @@ To skip the questions entirely, pass the answers as parameters:
 ```
 
 Unattended parameters: `-OptionalAppIds`, `-ResetTaskbar`, `-SetTimeZone`, `-InstallOffice`,
-`-DisableSmartAppControl`, `-RemoveVendorBloat`, `-InstallVendorTool`, `-Vendor` (Auto, Dell, HP,
+`-DisableSmartAppControl`, `-RemoveMcAfee`, `-McAfeeCloseBrowsers`, `-RemoveVendorBloat`, `-InstallVendorTool`, `-Vendor` (Auto, Dell, HP,
 Lenovo; Auto detects the brand), and `-SkipStep` (WinGet, WindowsUpdate, Bloatware, Apps, Power, Startup,
 DiskCleanup, RestorePoint, Agents). Paths: `-LogFolder`, `-AgentsFolder`, `-OfficeFolder`,
 `-OfficeConfigFile`, `-VendorScriptsFolder`.
@@ -78,6 +81,22 @@ the other apps, after the cleanup. On Dell, `-KeepDellCommandUpdate` is passed t
 script whenever Dell Command Update is being installed, so the cleanup doesn't remove it.
 
 Brands, scripts and tools are listed in `$VendorCatalog` in `BloatBlaster.ps1`.
+
+## McAfee removal
+
+`-RemoveMcAfee` runs `Vendors\Remove_McAfee_ConsumerExtras.ps1` in its own PowerShell process,
+after the main bloatware removal and before the brand cleanup (the brand scripts also target
+McAfee but can't remove it silently). It logs to `C:\Installs\McAfee_Removal.log`.
+
+- It removes McAfee apps it can uninstall silently, Store packages, and McAfee browser extensions,
+  and sets browser policies so WebAdvisor doesn't come back. Anything it can't remove (for example
+  the Total Protection suite without a silent uninstaller) is listed as REMAINING and the step is
+  marked with a warning.
+- Extension files can only be removed while the browsers are closed. `-McAfeeCloseBrowsers` closes
+  Chrome, Edge and Firefox first (unsaved browser work is lost); without it, extension removal
+  finishes after the next browser restart.
+- In console mode it only asks when McAfee software is found. The GUI option is always available,
+  because it also cleans up leftover McAfee browser extensions.
 
 ## Editing the app lists
 

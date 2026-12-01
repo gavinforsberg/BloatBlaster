@@ -246,6 +246,7 @@ function Read-BloatBlasterScript {
         SupportsSac      = $params.ContainsKey('DisableSmartAppControl')
         SupportsVendor   = $params.ContainsKey('RemoveVendorBloat') -and $params.ContainsKey('InstallVendorTool') -and $vendorCatalog
         VendorCatalog    = $vendorCatalog
+        SupportsMcAfee   = $params.ContainsKey('RemoveMcAfee') -and $params.ContainsKey('McAfeeCloseBrowsers')
         Required         = @(& $getHashtables 'RequiredApps')
         Optional         = @(& $getHashtables 'OptionalSoftware')
         Bloatware        = $bloat
@@ -276,6 +277,7 @@ $StepDefs = @(
     @{ Key = 'WinGet';        Name = 'WinGet';          Section = 'Updating App Installer and verifying WinGet'; Box = 'StepWinGet' }
     @{ Key = 'WindowsUpdate'; Name = 'Windows Update';  Section = 'Windows Update';                Box = 'StepWindowsUpdate' }
     @{ Key = 'Bloatware';     Name = 'Bloatware';       Section = 'Targeted application removal'; Box = 'StepBloatware' }
+    @{ Key = 'McAfee';        Name = 'McAfee';          Section = 'McAfee removal';                Box = 'OptMcAfee' }
     @{ Key = 'VendorBloat';   Name = 'Brand bloatware'; Section = 'Manufacturer bloatware*';       Box = 'OptVendorBloat' }
     @{ Key = 'SmartAppControl'; Name = 'Smart App Control'; Section = 'Smart App Control';         Box = 'OptSmartApp' }
     @{ Key = 'Apps';          Name = 'Apps';            Section = 'Application installs*';        Box = 'StepApps' }
@@ -472,6 +474,16 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                 <CheckBox x:Name="OptVendorTool" Style="{StaticResource StepBox}">
                   <StackPanel Margin="4,0,0,0"><TextBlock x:Name="VendorToolTitle" Text="Install driver/update tool" FontWeight="SemiBold"/>
                     <TextBlock x:Name="VendorToolHint" Style="{StaticResource Hint}"/></StackPanel>
+                </CheckBox>
+
+                <TextBlock Style="{StaticResource Section}" Text="MCAFEE"/>
+                <CheckBox x:Name="OptMcAfee" Style="{StaticResource StepBox}">
+                  <StackPanel Margin="4,0,0,0"><TextBlock Text="Remove McAfee software" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="McAfeeHint" Style="{StaticResource Hint}" Text="Checking..."/></StackPanel>
+                </CheckBox>
+                <CheckBox x:Name="OptMcAfeeClose" Style="{StaticResource StepBox}" Margin="22,2,0,5" IsEnabled="False">
+                  <StackPanel Margin="4,0,0,0"><TextBlock Text="Close browsers during removal" FontWeight="SemiBold"/>
+                    <TextBlock Style="{StaticResource Hint}" Text="Closes Chrome, Edge and Firefox so McAfee extensions are removed now. Unsaved browser work is lost."/></StackPanel>
                 </CheckBox>
 
                 <TextBlock Style="{StaticResource Section}" Text="OPTIONAL (THE SCRIPT USED TO ASK THESE)"/>
@@ -821,6 +833,50 @@ function Update-VendorOption {
     }
 }
 
+# Same idea as Get-McAfeeSoftware in the script: installed McAfee apps and Store packages
+function Get-McAfeeSoftware {
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+                     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+                     'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall') {
+        if (-not (Test-Path -LiteralPath $key)) { continue }
+        Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue |
+            Get-ItemProperty -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -and ($_.DisplayName -match '(?i)McAfee|\bTrue\s*Key\b' -or $_.Publisher -match '(?i)McAfee') } |
+            ForEach-Object { $names.Add([string]$_.DisplayName) }
+    }
+    try {
+        Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object { $_.Name -match '(?i)McAfee' } |
+            ForEach-Object { $names.Add([string]$_.Name) }
+    }
+    catch { }
+    @($names | Sort-Object -Unique)
+}
+
+# Sets up the McAfee option from what's installed and whether the cleanup script is present
+function Update-McAfeeOption {
+    if (-not $state.ContainsKey('McAfeeFound')) { $state.McAfeeFound = @(Get-McAfeeSoftware) }
+    $found = @($state.McAfeeFound)
+    $box   = $ui.OptMcAfee
+
+    if (-not ($state.Script -and $state.Script.SupportsMcAfee)) {
+        $box.IsChecked = $false; $box.IsEnabled = $false
+        $ui.McAfeeHint.Text = "This version of the script doesn't support it."
+    }
+    elseif (-not (Test-Path -LiteralPath (Join-Path (Join-Path (Split-Path -Parent $state.Script.Path) 'Vendors') 'Remove_McAfee_ConsumerExtras.ps1') -PathType Leaf)) {
+        $box.IsChecked = $false; $box.IsEnabled = $false
+        $ui.McAfeeHint.Text = 'Vendors\Remove_McAfee_ConsumerExtras.ps1 not found next to the script.'
+    }
+    else {
+        # Left available even when nothing is found: it also cleans up leftover browser extensions
+        $box.IsEnabled = $true
+        $ui.McAfeeHint.Text = if ($found.Count) { "Found: $($found -join ', ')." }
+                              else { 'No McAfee apps found on this PC. Still removes leftover McAfee browser extensions.' }
+    }
+    $ui.OptMcAfeeClose.IsEnabled = [bool]$box.IsChecked
+    if (-not $box.IsChecked) { $ui.OptMcAfeeClose.IsChecked = $false }
+}
+
 # Rebuilds the step chips as "pending" from the current checkboxes (not during or right after a run)
 function Reset-StepChips {
     if ($state.Running) { return }
@@ -917,6 +973,7 @@ function Import-ScriptInfo {
 
     Update-SacOption
     Update-VendorOption
+    Update-McAfeeOption
     Update-PathStatus
     Update-StepSelection
 }
@@ -1093,6 +1150,9 @@ function Start-Setup {
            "Bloatware to remove: $($bloat.Count) app(s)`n`n"
     if ((Get-StepEnabled 'Office') -and $ui.OfficeStatus.Text -like "$([char]0x26A0)*") { $msg += "Note: Microsoft 365 files are missing, so that step will fail.`n" }
     if ((Get-StepEnabled 'Taskbar')) { $msg += "Note: Explorer will restart to reset the taskbar.`n" }
+    if (Get-StepEnabled 'McAfee') {
+        $msg += 'McAfee: remove apps and browser extensions' + $(if ($ui.OptMcAfeeClose.IsChecked) { ' (closes Chrome, Edge and Firefox; unsaved browser work is lost)' } else { '' }) + ".`n"
+    }
     if ($state.VendorInfo -and ((Get-StepEnabled 'VendorBloat') -or $ui.OptVendorTool.IsChecked)) {
         $vi = $state.VendorInfo
         $what = @()
@@ -1121,6 +1181,7 @@ function Start-Setup {
     if (Get-StepEnabled 'TimeZone')   { $parts += '-SetTimeZone' }
     if (Get-StepEnabled 'Office')     { $parts += '-InstallOffice' }
     if (Get-StepEnabled 'SmartAppControl') { $parts += '-DisableSmartAppControl' }
+    if (Get-StepEnabled 'McAfee')          { $parts += '-RemoveMcAfee'; if ($ui.OptMcAfeeClose.IsChecked) { $parts += '-McAfeeCloseBrowsers' } }
     if (Get-StepEnabled 'VendorBloat')     { $parts += '-RemoveVendorBloat' }
     if ($ui.OptVendorTool.IsChecked)       { $parts += '-InstallVendorTool' }
 
@@ -1206,9 +1267,12 @@ $ui.OptVendorTool.Add_Click({
     Update-StepSelection
 })
 
+# "Close browsers" only applies when McAfee removal is ticked
+$ui.OptMcAfee.Add_Click({ Update-McAfeeOption })
+
 # Select all skips options that are greyed out on this PC
-$ui.StepsAll.Add_Click({  foreach ($b in $stepBoxes) { if ($ui[$b].IsEnabled) { $ui[$b].IsChecked = $true } };  Update-StepSelection })
-$ui.StepsNone.Add_Click({ foreach ($b in $stepBoxes) { $ui[$b].IsChecked = $false }; Update-StepSelection })
+$ui.StepsAll.Add_Click({  foreach ($b in $stepBoxes) { if ($ui[$b].IsEnabled) { $ui[$b].IsChecked = $true } };  Update-McAfeeOption; Update-StepSelection })
+$ui.StepsNone.Add_Click({ foreach ($b in $stepBoxes) { $ui[$b].IsChecked = $false }; $ui.OptVendorTool.IsChecked = $false; Update-McAfeeOption; Update-StepSelection })
 
 # Checklist clicks bubble up from the item checkboxes
 $listClick = [System.Windows.RoutedEventHandler]{ Update-Summary }

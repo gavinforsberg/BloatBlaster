@@ -98,8 +98,17 @@ param (
     # (Dell Command Update, HP Image Assistant, Lenovo System Update)
     [switch]$InstallVendorTool,
 
-    # Folder with the brand cleanup scripts. Defaults to .\Vendors next to this script.
+    # Folder with the brand and McAfee cleanup scripts. Defaults to .\Vendors next to this script.
     [string]$VendorScriptsFolder,
+
+    # ----- McAfee -----
+    # Runs Vendors\Remove_McAfee_ConsumerExtras.ps1: McAfee apps, Store packages and
+    # browser extensions (WebAdvisor etc.) in Chrome, Edge and Firefox.
+    [switch]$RemoveMcAfee,
+
+    # Lets the McAfee cleanup close Chrome, Edge and Firefox so it can remove extension
+    # files now. Unsaved browser work is lost. Without it, extension removal waits for a browser restart.
+    [switch]$McAfeeCloseBrowsers,
 
     # Steps to skip. Works with or without -Unattended.
     [ValidateSet('WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Startup', 'DiskCleanup', 'RestorePoint', 'Agents')]
@@ -1013,6 +1022,72 @@ function Invoke-VendorBloatRemoval {
 
 #endregion
 
+#region ---------- McAfee ----------
+
+$McAfeeScriptName = 'Remove_McAfee_ConsumerExtras.ps1'
+
+# Names of installed McAfee software (uninstall entries and Store packages). Used to decide
+# whether to ask; the cleanup script does its own, more thorough, discovery.
+function Get-McAfeeSoftware {
+    $names = New-Object System.Collections.Generic.List[string]
+    $keys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+    )
+    foreach ($key in $keys) {
+        if (-not (Test-Path -LiteralPath $key)) { continue }
+        Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue |
+            Get-ItemProperty -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -and ($_.DisplayName -match '(?i)McAfee|\bTrue\s*Key\b' -or $_.Publisher -match '(?i)McAfee') } |
+            ForEach-Object { $names.Add([string]$_.DisplayName) }
+    }
+    try {
+        Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object { $_.Name -match '(?i)McAfee' } |
+            ForEach-Object { $names.Add([string]$_.Name) }
+    }
+    catch { }   # needs admin; the cleanup script checks Store packages itself
+    @($names | Sort-Object -Unique)
+}
+
+function Test-BrowserRunning {
+    [bool](Get-Process -Name chrome, msedge, firefox -ErrorAction SilentlyContinue)
+}
+
+# Runs the McAfee cleanup in its own PowerShell process (it calls exit and sets its own preferences)
+function Invoke-McAfeeRemoval {
+    param(
+        [string]$Folder,
+        [switch]$CloseBrowsers
+    )
+
+    Write-Section 'McAfee removal'
+
+    $path = Join-Path $Folder $McAfeeScriptName
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        Set-Failure "McAfee cleanup script not found: $path. Skipping McAfee removal."
+        return
+    }
+
+    $mcafeeLog = Join-Path $LogFolder 'McAfee_Removal.log'
+    $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $path, '-LogPath', $mcafeeLog)
+    if ($CloseBrowsers) {
+        $psArgs += '-CloseBrowsers'
+        Write-Host '  Chrome, Edge and Firefox will be closed so extension files can be removed.'
+    }
+
+    Write-Host "  Running $McAfeeScriptName (log: $mcafeeLog)"
+    & (Join-Path $PSHOME 'powershell.exe') @psArgs | Out-Host
+    $code = $LASTEXITCODE
+
+    if ($code -eq 0) { Write-Host '  McAfee removal verified.' -ForegroundColor Green }
+    else {
+        Set-Failure "$McAfeeScriptName exited with code $code. Some McAfee items remain or need a restart; see the REMAINING / NOT COMPLETED lines above or $mcafeeLog."
+    }
+}
+
+#endregion
+
 #region ---------- Smart App Control ----------
 
 # Returns On, Evaluation, Off or NotAvailable (older Windows / no Smart App Control)
@@ -1276,6 +1351,8 @@ try {
     $device        = Get-DeviceVendor -Override $Vendor
     $doVendorBloat = [bool]$RemoveVendorBloat
     $doVendorTool  = [bool]$InstallVendorTool
+    $doMcAfee      = [bool]$RemoveMcAfee
+    $mcafeeClose   = [bool]$McAfeeCloseBrowsers
 
     if ($Unattended) {
         # Answers come from parameters (e.g. BloatBlaster_GUI.ps1)
@@ -1318,6 +1395,19 @@ try {
         else {
             Write-Host "`nThis PC: '$($device.Manufacturer)'. No Dell/HP/Lenovo cleanup or driver tool applies (use -Vendor to force one)."
         }
+
+        # McAfee: only ask when some is installed
+        if (-not $doMcAfee) {
+            $mcafeeFound = @(Get-McAfeeSoftware)
+            if ($mcafeeFound.Count) {
+                Write-Host "`nMcAfee software found: $($mcafeeFound -join ', ')" -ForegroundColor Cyan
+                $doMcAfee = Read-YesNo "Remove McAfee software and browser extensions with $McAfeeScriptName?"
+            }
+            else { Write-Host "`nNo McAfee software found." }
+        }
+        if ($doMcAfee -and -not $mcafeeClose -and (Test-BrowserRunning)) {
+            $mcafeeClose = Read-YesNo 'A browser is open. Close Chrome/Edge/Firefox during McAfee removal so its extensions can be removed now? (Unsaved browser work is lost.)'
+        }
     }
 
     # Brand options only apply to a recognised brand
@@ -1351,12 +1441,15 @@ try {
     else {
         Write-Host "Manufacturer:   $($device.Manufacturer) (no brand options)"
     }
+    Write-Host "Remove McAfee:  $doMcAfee$(if ($doMcAfee -and $mcafeeClose) { ' (closing browsers)' })"
     if ($SkipStep.Count) { Write-Host "Skipping:       $($SkipStep -join ', ')" }
     Write-Host "`nAll questions answered. The rest of setup runs unattended." -ForegroundColor Green
 
     if ('WinGet'        -notin $SkipStep) { [void](Initialize-WinGet) }
     if ('WindowsUpdate' -notin $SkipStep) { Invoke-WindowsUpdate -MaxCycles $MaxUpdateCycles }
     if ('Bloatware'     -notin $SkipStep) { Remove-Bloatware -Apps $AppsToRemove }
+    # McAfee before the brand cleanup: the brand scripts also target McAfee but can't remove it silently
+    if ($doMcAfee) { Invoke-McAfeeRemoval -Folder $VendorScriptsFolder -CloseBrowsers:$mcafeeClose }
     # Before app installs, so the driver tool is installed fresh after the brand cleanup
     if ($doVendorBloat) { Invoke-VendorBloatRemoval -Device $device -Folder $VendorScriptsFolder -KeepTool:$doVendorTool }
     # Before app installs, since Smart App Control can block some installers
