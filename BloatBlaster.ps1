@@ -86,8 +86,13 @@ param (
     # and new user profiles)
     [switch]$ResetTaskbar,
 
-    # Turns off recent files and "Show mobile device" in the Start menu (account running setup)
+    # Turns off recent files and "Show mobile device" in the Start menu (every account)
     [switch]$CleanStartMenu,
+
+    # Turns off personalized offers, advertising ID, optional diagnostic data, inking and typing
+    # personalization and Delivery Optimization peer downloads for every account, using policies
+    # (see Set-PrivacySetting)
+    [switch]$SetPrivacy,
     [switch]$SetTimeZone,
     [switch]$InstallOffice,
 
@@ -284,6 +289,8 @@ function Read-YesNo {
 
 # Creates the key only if missing. (New-Item -Force on an existing registry key wipes its values.)
 function Set-RegistryValue {
+    # CmdletBinding: callers can pass -ErrorAction Stop so a failure reaches their catch block
+    [CmdletBinding()]
     param(
         [string]$Path,
         [string]$Name,
@@ -1056,27 +1063,221 @@ function Disable-StartupApp {
 
 #region ---------- Taskbar / time zone ----------
 
+# ---- Settings for every account (local Group Policy) ----
+# Per-user settings that have no computer-wide policy go into the local Group Policy's User
+# Configuration (%SystemRoot%\System32\GroupPolicy\User\Registry.pol). Windows applies it to every
+# account, including ones created later, at each sign-in and policy refresh. A domain GPO that sets
+# the same value wins. Shown in gpedit.msc under User Configuration (non-template values appear as
+# "Extra Registry Settings").
+$LocalGpoRoot = Join-Path $env:SystemRoot 'System32\GroupPolicy'
+
+# Registry.pol format: 'PReg', version 1, then [key;value;type;size;data] entries (UTF-16LE text)
+function Read-PolString {
+    param([byte[]]$Bytes, [ref]$Pos)
+    $start = $Pos.Value
+    while ($Pos.Value + 1 -lt $Bytes.Length -and ($Bytes[$Pos.Value] -ne 0 -or $Bytes[$Pos.Value + 1] -ne 0)) { $Pos.Value += 2 }
+    $text = [Text.Encoding]::Unicode.GetString($Bytes, $start, $Pos.Value - $start)
+    $Pos.Value += 2
+    $text
+}
+
+function Assert-PolChar {
+    param([byte[]]$Bytes, [ref]$Pos, [char]$Char)
+    if ($Pos.Value + 1 -ge $Bytes.Length -or [BitConverter]::ToChar($Bytes, $Pos.Value) -ne $Char) {
+        throw "Registry.pol is damaged near byte $($Pos.Value)."
+    }
+    $Pos.Value += 2
+}
+
+function Read-RegistryPol {
+    param([string]$Path)
+    if (-not [IO.File]::Exists($Path)) { return }
+    $b = [IO.File]::ReadAllBytes($Path)
+    if ($b.Length -eq 0) { return }
+    if ($b.Length -lt 8 -or [Text.Encoding]::ASCII.GetString($b, 0, 4) -ne 'PReg' -or [BitConverter]::ToUInt32($b, 4) -ne 1) {
+        throw "$Path is not a Registry.pol file."
+    }
+    $pos = 8
+    while ($pos -lt $b.Length) {
+        Assert-PolChar $b ([ref]$pos) '['
+        $key = Read-PolString $b ([ref]$pos)
+        Assert-PolChar $b ([ref]$pos) ';'
+        $name = Read-PolString $b ([ref]$pos)
+        Assert-PolChar $b ([ref]$pos) ';'
+        if ($pos + 10 -gt $b.Length) { throw 'Registry.pol is damaged (entry cut short).' }
+        $type = [BitConverter]::ToUInt32($b, $pos); $pos += 4
+        Assert-PolChar $b ([ref]$pos) ';'
+        $size = [BitConverter]::ToUInt32($b, $pos); $pos += 4
+        Assert-PolChar $b ([ref]$pos) ';'
+        if ($pos + $size -gt $b.Length) { throw 'Registry.pol is damaged (data cut short).' }
+        $data = New-Object byte[] $size
+        [Array]::Copy($b, $pos, $data, 0, $size); $pos += $size
+        Assert-PolChar $b ([ref]$pos) ']'
+        [pscustomobject]@{ Key = $key; Name = $name; Type = $type; Data = $data }
+    }
+}
+
+function Write-RegistryPol {
+    param([string]$Path, [object[]]$Entries)
+    $u  = [Text.Encoding]::Unicode
+    $ms = New-Object IO.MemoryStream
+    $w  = New-Object IO.BinaryWriter $ms
+    $w.Write([Text.Encoding]::ASCII.GetBytes('PReg')); $w.Write([uint32]1)
+    foreach ($e in $Entries) {
+        $w.Write($u.GetBytes('[' + $e.Key + [char]0 + ';' + $e.Name + [char]0 + ';'))
+        $w.Write([uint32]$e.Type); $w.Write($u.GetBytes(';'))
+        $w.Write([uint32]$e.Data.Length); $w.Write($u.GetBytes(';'))
+        $w.Write([byte[]]$e.Data); $w.Write($u.GetBytes(']'))
+    }
+    $w.Flush()
+    $dir = Split-Path -Parent $Path
+    if (-not [IO.Directory]::Exists($dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
+    [IO.File]::WriteAllBytes($Path, $ms.ToArray())
+}
+
+# Adds a client-side extension pair to a gPC...ExtensionNames value: [{CSE}{tool}][{CSE}{tool}]
+function Add-GpoExtensionName {
+    param([string]$Current, [string]$Cse, [string]$Tool)
+    $groups = @([regex]::Matches($Current, '\[([^\]]*)\]') | ForEach-Object { , @([regex]::Matches($_.Groups[1].Value, '\{[^}]+\}') | ForEach-Object { $_.Value.ToUpper() }) })
+    $hit = $false
+    $groups = @(foreach ($g in $groups) {
+        if ($g.Count -and $g[0] -eq $Cse) {
+            $hit = $true
+            , @(@($g[0]) + @(@($g | Select-Object -Skip 1) + $Tool | Sort-Object -Unique))
+        }
+        else { , $g }
+    })
+    if (-not $hit) { $groups += , @($Cse, $Tool) }
+    ($groups | Where-Object { $_.Count } | Sort-Object { $_[0] } | ForEach-Object { '[' + ($_ -join '') + ']' }) -join ''
+}
+
+# Bumps the user half of the local GPO version and registers the registry extension, so
+# Windows re-reads User\Registry.pol at the next sign-in or refresh
+function Update-LocalGpoIni {
+    param([string]$Root)
+    $ini   = Join-Path $Root 'gpt.ini'
+    $lines = @(if ([IO.File]::Exists($ini)) { [IO.File]::ReadAllLines($ini) })
+    $version = [uint32]0; $ext = ''
+    foreach ($l in $lines) {
+        if ($l -match '^\s*Version\s*=\s*(\d+)\s*$') { $version = [uint32]$Matches[1] }
+        if ($l -match '^\s*gPCUserExtensionNames\s*=\s*(.*?)\s*$') { $ext = $Matches[1] }
+    }
+    $user    = ((($version -shr 16) + 1) -band 0xFFFF)
+    $machine = $version -band 0xFFFF
+    $ext = Add-GpoExtensionName -Current $ext -Cse '{35378EAC-683F-11D2-A89A-00C04FBBCFA2}' -Tool '{D02B1F73-3407-48AE-BA88-E8213C6761F1}'
+
+    $out = @($lines | Where-Object { $_ -notmatch '^\s*(Version|gPCUserExtensionNames)\s*=' })
+    $at  = [array]::FindIndex([string[]]$out, [Predicate[string]]{ param($x) $x -match '^\s*\[General\]\s*$' })
+    $new = @("gPCUserExtensionNames=$ext", "Version=$($user * 65536 + $machine)")
+    $out = if ($at -ge 0) { @($out[0..$at]) + $new + @($out | Select-Object -Skip ($at + 1)) } else { @('[General]') + $new + $out }
+    [IO.File]::WriteAllLines($ini, [string[]]$out, [Text.Encoding]::ASCII)
+}
+
+# Sets DWORD values (Key is relative to HKCU) for every account through local Group Policy, and
+# right away for the account running setup
+function Set-AllUsersSetting {
+    param(
+        [object[]]$Settings,
+        [string]$GpoRoot         = $LocalGpoRoot,
+        [string]$CurrentUserRoot = 'HKCU:'
+    )
+    $polPath = Join-Path $GpoRoot 'User\Registry.pol'
+    $entries = @(Read-RegistryPol $polPath)
+    foreach ($s in $Settings) {
+        # Replace any earlier entry for the same value, including a "delete this value" entry
+        $entries = @($entries | Where-Object { -not ($_.Key -eq $s.Key -and ($_.Name -eq $s.Name -or $_.Name -eq "**del.$($s.Name)")) })
+        $entries += [pscustomobject]@{ Key = $s.Key; Name = $s.Name; Type = 4; Data = [BitConverter]::GetBytes([uint32]$s.Value) }
+    }
+    Write-RegistryPol -Path $polPath -Entries $entries
+    Update-LocalGpoIni -Root $GpoRoot
+    foreach ($s in $Settings) {
+        Set-RegistryValue -Path "$CurrentUserRoot\$($s.Key)" -Name $s.Name -Value $s.Value -ErrorAction Stop
+    }
+}
+
 # ---- Start menu ----
-# Turns off, for the account running setup:
+# Turns off, for every account (local Group Policy, see above):
 #  - recent files in Start's Recommended section (also recent files in File Explorer and Jump
 #    Lists: Settings > Personalization > Start > "Show recommended files...")
 #  - "Show mobile device in Start" (Phone Link companion pane)
 function Set-StartMenuCleanup {
-    param([string]$Root = 'HKCU:')
+    param(
+        [string]$GpoRoot         = $LocalGpoRoot,
+        [string]$CurrentUserRoot = 'HKCU:'
+    )
 
     Write-Section 'Start menu'
     $settings = @(
-        @{ Label = 'Recent files in Start, File Explorer and Jump Lists'; Path = "$Root\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name = 'Start_TrackDocs'; Value = 0 }
-        @{ Label = "'Show mobile device in Start'";                       Path = "$Root\Software\Microsoft\Windows\CurrentVersion\Start\Companions\Microsoft.YourPhone_8wekyb3d8bbwe"; Name = 'IsEnabled'; Value = 0 }
+        @{ Label = 'Recent files in Start, File Explorer and Jump Lists'; Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackDocs'; Value = 0 }
+        @{ Label = "'Show mobile device in Start'";                       Key = 'Software\Microsoft\Windows\CurrentVersion\Start\Companions\Microsoft.YourPhone_8wekyb3d8bbwe'; Name = 'IsEnabled'; Value = 0 }
     )
-    foreach ($s in $settings) {
-        try {
-            Set-RegistryValue -Path $s.Path -Name $s.Name -Value $s.Value
-            Write-Host "  $($s.Label): off" -ForegroundColor Green
-        }
-        catch { Set-Failure "Could not turn off $($s.Label): $($_.Exception.Message)" }
+    try {
+        Set-AllUsersSetting -Settings $settings -GpoRoot $GpoRoot -CurrentUserRoot $CurrentUserRoot
+        foreach ($s in $settings) { Write-Host "  $($s.Label): off" -ForegroundColor Green }
+        Write-Host '  Applies to every account through local Group Policy, at each sign-in.'
     }
-    Write-Host '  Takes effect when Explorer restarts (the taskbar and Win11Debloat steps restart it) or at the next sign-in.'
+    catch { Set-Failure "Could not set the Start menu settings: $($_.Exception.Message)" }
+}
+
+# ---- Privacy ----
+# Turns off, for every account:
+#  Privacy & security > Recommendations & offers
+#  Privacy & security > Inking & typing personalization: custom inking and typing dictionary
+#  Privacy & security > Diagnostics & feedback: optional diagnostic data, improve inking & typing
+#  Windows Update > Advanced options > Delivery Optimization: allow downloads from other devices
+# Machine = computer policy in HKLM (the toggle shows "managed by your organization").
+# User    = no computer policy exists, so it goes to the local Group Policy User Configuration.
+function Set-PrivacySetting {
+    param(
+        [string]$MachineRoot     = 'HKLM:',
+        [string]$GpoRoot         = $LocalGpoRoot,
+        [string]$CurrentUserRoot = 'HKCU:'
+    )
+
+    Write-Section 'Privacy settings'
+    $pol = 'Software\Policies\Microsoft'
+    $cvp = 'Software\Microsoft\Windows\CurrentVersion\Policies'
+    $cdm = 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
+    $rows = @(
+        @{ Group = 'Recommendations & offers'; Label = 'Personalized offers';                    Scope = 'User';    Key = "$pol\Windows\CloudContent";  Name = 'DisableTailoredExperiencesWithDiagnosticData'; Value = 1 }
+        @{ Group = 'Recommendations & offers'; Label = 'Let websites access my language list';   Scope = 'User';    Key = 'Control Panel\International\User Profile'; Name = 'HttpAcceptLanguageOptOut'; Value = 1 }
+        @{ Group = 'Recommendations & offers'; Label = 'Improve Start and search results';       Scope = 'User';    Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackProgs'; Value = 0 }
+        @{ Group = 'Recommendations & offers'; Label = 'Recommendations and offers in Settings'; Scope = 'Machine'; Key = "$cvp\Explorer";               Name = 'AllowOnlineTips'; Value = 0 }
+        @{ Group = 'Recommendations & offers'; Label = 'Recommendations and offers in Settings'; Scope = 'User';    Key = $cdm; Name = 'SubscribedContent-338393Enabled'; Value = 0 }
+        @{ Group = 'Recommendations & offers'; Label = 'Recommendations and offers in Settings'; Scope = 'User';    Key = $cdm; Name = 'SubscribedContent-353694Enabled'; Value = 0 }
+        @{ Group = 'Recommendations & offers'; Label = 'Recommendations and offers in Settings'; Scope = 'User';    Key = $cdm; Name = 'SubscribedContent-353696Enabled'; Value = 0 }
+        @{ Group = 'Recommendations & offers'; Label = 'Advertising ID';                         Scope = 'Machine'; Key = "$pol\Windows\AdvertisingInfo"; Name = 'DisabledByGroupPolicy'; Value = 1 }
+        @{ Group = 'Inking & typing personalization'; Label = 'Custom inking and typing dictionary'; Scope = 'Machine'; Key = "$pol\InputPersonalization"; Name = 'RestrictImplicitInkCollection'; Value = 1 }
+        @{ Group = 'Inking & typing personalization'; Label = 'Custom inking and typing dictionary'; Scope = 'Machine'; Key = "$pol\InputPersonalization"; Name = 'RestrictImplicitTextCollection'; Value = 1 }
+        # 1 = required diagnostic data only
+        @{ Group = 'Diagnostics & feedback'; Label = 'Send optional diagnostic data';            Scope = 'Machine'; Key = "$pol\Windows\DataCollection"; Name = 'AllowTelemetry'; Value = 1 }
+        @{ Group = 'Diagnostics & feedback'; Label = 'Improve inking and typing';                Scope = 'Machine'; Key = "$cvp\TextInput";              Name = 'AllowLinguisticDataCollection'; Value = 0 }
+        # 0 = HTTP only: downloads from Microsoft, no peers on the network or internet
+        @{ Group = 'Delivery Optimization'; Label = 'Allow downloads from other devices';        Scope = 'Machine'; Key = "$pol\Windows\DeliveryOptimization"; Name = 'DODownloadMode'; Value = 0 }
+    )
+
+    $failed = @{}
+    $userRows = @($rows | Where-Object { $_.Scope -eq 'User' })
+    try { Set-AllUsersSetting -Settings $userRows -GpoRoot $GpoRoot -CurrentUserRoot $CurrentUserRoot }
+    catch {
+        foreach ($r in $userRows) { $failed[$r.Label] = $true }
+        Set-Failure "Could not write the all-users privacy settings (local Group Policy): $($_.Exception.Message)"
+    }
+    foreach ($r in @($rows | Where-Object { $_.Scope -eq 'Machine' })) {
+        try { Set-RegistryValue -Path "$MachineRoot\$($r.Key)" -Name $r.Name -Value $r.Value -ErrorAction Stop }
+        catch {
+            $failed[$r.Label] = $true
+            Set-Failure "Could not turn off '$($r.Label)' ($($r.Name)): $($_.Exception.Message)"
+        }
+    }
+
+    foreach ($group in @($rows | ForEach-Object { $_.Group } | Select-Object -Unique)) {
+        Write-Host "  $group"
+        foreach ($label in @($rows | Where-Object { $_.Group -eq $group } | ForEach-Object { $_.Label } | Select-Object -Unique)) {
+            if (-not $failed[$label]) { Write-Host "    $($label): off" -ForegroundColor Green }
+        }
+    }
+    Write-Host '  Applies to every account (computer policies and local Group Policy). Some take effect after a restart.'
 }
 
 # ---- Taskbar ----
@@ -2178,6 +2379,7 @@ try {
         }
         $doTaskbar  = [bool]$ResetTaskbar
         $doStart    = [bool]$CleanStartMenu
+        $doPrivacy  = [bool]$SetPrivacy
         $doTimeZone = [bool]$SetTimeZone
         $doOffice   = [bool]$InstallOffice
         $doSac      = [bool]$DisableSmartAppControl
@@ -2188,6 +2390,7 @@ try {
         $selectedOptional = @(Select-OptionalSoftware -Catalog $OptionalSoftware)
         $doTaskbar        = Read-YesNo "`nClear the taskbar and pin only File Explorer, Firefox and PowerShell?"
         $doStart          = Read-YesNo "Turn off recent files and 'Show mobile device' in the Start menu?"
+        $doPrivacy        = Read-YesNo 'Turn off personalized offers, advertising ID, optional diagnostic data, inking/typing personalization and update sharing with other devices?'
         $doTimeZone       = Read-YesNo 'Set the time zone to Central Standard Time?'
         $doOffice         = Read-YesNo 'Install Microsoft 365?'
 
@@ -2273,6 +2476,7 @@ try {
     Write-Host "`nOptional apps:  $(if ($selectedOptional.Count) { ($selectedOptional | ForEach-Object { $_.Name }) -join ', ' } else { 'None' })"
     Write-Host "Taskbar pins:   $(if ($doTaskbar) { 'File Explorer, Firefox, PowerShell' } else { 'Not changed' })"
     Write-Host "Start cleanup:  $doStart"
+    Write-Host "Privacy:        $doPrivacy"
     Write-Host "Set time zone:  $doTimeZone"
     Write-Host "Install M365:   $doOffice"
     Write-Host "Disable SAC:    $doSac"
@@ -2312,6 +2516,7 @@ try {
     if ($doWin11Debloat) { Invoke-Win11Debloat -Folder $VendorScriptsFolder -Options $debloatOptions }
 
     if ($doStart)    { Set-StartMenuCleanup } else { Write-Host "`nStart menu not changed." }
+    if ($doPrivacy)  { Set-PrivacySetting }   else { Write-Host "`nPrivacy settings not changed." }
     if ($doTaskbar)  { Set-TaskbarLayout }    else { Write-Host "`nTaskbar not changed." }
     if ($doTimeZone) { Set-CentralTimeZone } else { Write-Host "`nTime zone not changed." }
 

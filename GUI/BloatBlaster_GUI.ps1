@@ -261,6 +261,7 @@ function Read-BloatBlasterScript {
         SupportsGui      = $params.ContainsKey('Unattended') -and $params.ContainsKey('SkipStep')
         SupportsSac      = $params.ContainsKey('DisableSmartAppControl')
         SupportsStart    = $params.ContainsKey('CleanStartMenu')
+        SupportsPrivacy  = $params.ContainsKey('SetPrivacy')
         SupportsVendor   = $params.ContainsKey('RemoveVendorBloat') -and $params.ContainsKey('InstallVendorTool') -and $vendorCatalog
         SupportsDrivers  = $params.ContainsKey('InstallDriverUpdates')
         SupportsBios     = $params.ContainsKey('InstallBiosUpdate')
@@ -307,6 +308,7 @@ $StepDefs = @(
     @{ Key = 'Startup';       Name = 'Startup apps';    Section = 'Disabling startup apps*';      Box = 'StepStartup' }
     @{ Key = 'Win11Debloat';  Name = 'Win11Debloat';    Section = 'Win11Debloat';                  Box = 'OptWin11Debloat' }
     @{ Key = 'StartMenu';     Name = 'Start menu';      Section = 'Start menu';                    Box = 'OptStartMenu' }
+    @{ Key = 'Privacy';       Name = 'Privacy';         Section = 'Privacy settings';              Box = 'OptPrivacy' }
     @{ Key = 'Taskbar';       Name = 'Taskbar';         Section = 'Taskbar pins';                  Box = 'OptTaskbar' }
     @{ Key = 'TimeZone';      Name = 'Time zone';       Section = 'Time zone';                     Box = 'OptTimeZone' }
     @{ Key = 'DiskCleanup';   Name = 'Disk Cleanup';    Section = 'Disk Cleanup';                  Box = 'StepDiskCleanup' }
@@ -528,7 +530,11 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                 <TextBlock Style="{StaticResource Section}" Text="OPTIONAL (THE SCRIPT USED TO ASK THESE)"/>
                 <CheckBox x:Name="OptStartMenu" Style="{StaticResource StepBox}">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Clean up the Start menu" FontWeight="SemiBold"/>
-                    <TextBlock x:Name="StartMenuHint" Style="{StaticResource Hint}" Text="Turns off recent files and 'Show mobile device in Start' for the account running setup."/></StackPanel>
+                    <TextBlock x:Name="StartMenuHint" Style="{StaticResource Hint}" Text="Turns off recent files and 'Show mobile device in Start' for every account (local Group Policy)."/></StackPanel>
+                </CheckBox>
+                <CheckBox x:Name="OptPrivacy" Style="{StaticResource StepBox}">
+                  <StackPanel Margin="4,0,0,0"><TextBlock Text="Privacy settings" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="PrivacyHint" Style="{StaticResource Hint}" Text="Turns off personalized offers, language list for websites, Start/search tracking, Settings offers, advertising ID, custom inking/typing dictionary, optional diagnostic data, improve inking/typing and downloads from other devices, for every account, using policies."/></StackPanel>
                 </CheckBox>
                 <CheckBox x:Name="OptTaskbar" Style="{StaticResource StepBox}">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Set taskbar pins" FontWeight="SemiBold"/>
@@ -1101,6 +1107,10 @@ function Import-ScriptInfo {
         $ui.OptStartMenu.IsChecked = $false; $ui.OptStartMenu.IsEnabled = $false
         $ui.StartMenuHint.Text = 'This version of the script has no Start menu option.'
     }
+    if (-not $info.SupportsPrivacy) {
+        $ui.OptPrivacy.IsChecked = $false; $ui.OptPrivacy.IsEnabled = $false
+        $ui.PrivacyHint.Text = 'This version of the script has no privacy option.'
+    }
     $ui.ScriptStatus.Foreground = '#047857'
 
     if (-not $info.SupportsGui) {
@@ -1327,6 +1337,7 @@ function Start-Setup {
     if ($ui.OfficeXmlBox.Text.Trim()) { $parts += '-OfficeConfigFile ' + (ConvertTo-PSLiteral $ui.OfficeXmlBox.Text.Trim()) }
     if (Get-StepEnabled 'Taskbar')    { $parts += '-ResetTaskbar' }
     if ((Get-StepEnabled 'StartMenu') -and $info.SupportsStart) { $parts += '-CleanStartMenu' }
+    if ((Get-StepEnabled 'Privacy') -and $info.SupportsPrivacy) { $parts += '-SetPrivacy' }
     if (Get-StepEnabled 'TimeZone')   { $parts += '-SetTimeZone' }
     if (Get-StepEnabled 'Office')     { $parts += '-InstallOffice' }
     if (Get-StepEnabled 'SmartAppControl') { $parts += '-DisableSmartAppControl' }

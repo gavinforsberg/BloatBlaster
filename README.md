@@ -21,7 +21,8 @@ Automated process to prep computers for customer delivery.
 - Optionally clears the taskbar and pins only File Explorer, Firefox and PowerShell (see below)
 - Optionally turns off recent files and "Show mobile device in Start" in the Start menu
   (Settings > Personalization > Start; `Start_TrackDocs` and the Phone Link companion setting)
-  for the account running setup
+  for every account, through the local Group Policy's User Configuration (see Privacy settings)
+- Optionally turns off privacy and offer settings for every account using policies (see below)
 - Optionally sets the time zone to Central
 - Disk Cleanup: empties Windows and user temp folders, error reports, the Delivery Optimization
   cache and the Recycle Bin, then runs DISM component cleanup (up to 20 minutes). Never touches
@@ -72,7 +73,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 .\BloatBlaster.ps1
 ```
 
-It asks its questions up front (optional apps, taskbar, time zone, Microsoft 365, Smart App Control,
+It asks its questions up front (optional apps, taskbar, Start menu, privacy, time zone, Microsoft 365, Smart App Control,
 on a Dell/HP/Lenovo PC the brand cleanup and driver tool, McAfee removal when McAfee is
 installed, and Win11Debloat with the default tweaks), then runs unattended.
 
@@ -82,7 +83,7 @@ To skip the questions entirely, pass the answers as parameters:
 .\BloatBlaster.ps1 -Unattended -OptionalAppIds 7zip.7zip, Zoom.Zoom -SetTimeZone -SkipStep DiskCleanup
 ```
 
-Unattended parameters: `-OptionalAppIds`, `-ResetTaskbar`, `-CleanStartMenu`, `-SetTimeZone`, `-InstallOffice`,
+Unattended parameters: `-OptionalAppIds`, `-ResetTaskbar`, `-CleanStartMenu`, `-SetPrivacy`, `-SetTimeZone`, `-InstallOffice`,
 `-DisableSmartAppControl`, `-RunWin11Debloat`, `-Win11DebloatOptions`, `-RemoveMcAfee`, `-McAfeeCloseBrowsers`, `-RemoveVendorBloat`, `-InstallVendorTool`, `-InstallDriverUpdates`, `-InstallBiosUpdate`, `-Vendor` (Auto, Dell, HP,
 Lenovo; Auto detects the brand), and `-SkipStep` (WinGet, WindowsUpdate, Bloatware, Apps, Power, Startup,
 DiskCleanup, RestorePoint, Agents). Paths: `-LogFolder`, `-AgentsFolder`, `-OfficeFolder`,
@@ -107,6 +108,35 @@ Windows PowerShell, in that order, using a taskbar layout XML
   Apps step; if its shortcut isn't found, it's left off with a warning.
 - Each pin has `PinGeneration="1"`, so users can unpin an app and it stays unpinned (Windows 11
   23H2/24H2 with the June 2025 update or later). Users can add their own pins.
+
+## Privacy settings
+
+`-SetPrivacy` (GUI: **Privacy settings**) turns these off for **every account**, including accounts
+created later, using policies:
+
+| Settings page | Turned off | How |
+|---|---|---|
+| Privacy & security > Recommendations & offers | Personalized offers | User policy `DisableTailoredExperiencesWithDiagnosticData` |
+| | Allow websites to access my language list | `HttpAcceptLanguageOptOut` = 1 (no policy exists) |
+| | Improve Start and search results | `Start_TrackProgs` = 0 (no policy exists) |
+| | Recommendations and offers in Settings | Computer policy `AllowOnlineTips` = 0, plus the Settings suggestion values |
+| | Advertising ID | Computer policy `DisabledByGroupPolicy` = 1 |
+| Privacy & security > Inking & typing personalization | Custom inking and typing dictionary | Computer policy `RestrictImplicitInkCollection` / `RestrictImplicitTextCollection` = 1 |
+| Privacy & security > Diagnostics & feedback | Send optional diagnostic data | Computer policy `AllowTelemetry` = 1 (required only) |
+| | Improve inking and typing | Computer policy `AllowLinguisticDataCollection` = 0 |
+| Windows Update > Advanced options > Delivery Optimization | Allow downloads from other devices | Computer policy `DODownloadMode` = 0 (HTTP only) |
+
+- **Computer policies** are written to HKLM. Settings shows these toggles as managed by your
+  organization, and users can't turn them back on.
+- **Per-user values** (personalized offers, language list, Start and search tracking, Settings
+  suggestions) have no computer policy. They go into the local Group Policy's User Configuration
+  (`C:\Windows\System32\GroupPolicy\User\Registry.pol`; the user version in `gpt.ini` is bumped).
+  Windows applies them to every account at each sign-in and policy refresh, so a user who turns
+  one back on gets it turned off again. They're also set right away for the account running setup.
+  They show in `gpedit.msc` under User Configuration (non-template values as "Extra Registry Settings").
+- Existing local policies are kept. On a domain-joined PC, a domain GPO that sets the same value wins.
+- Win11Debloat's default "Disable telemetry" tweak overlaps with some of these; running both is fine.
+- Windows Insider builds may hold back updates while optional diagnostic data is off.
 
 ## Manufacturer cleanup
 
