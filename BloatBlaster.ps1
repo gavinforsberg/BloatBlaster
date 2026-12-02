@@ -102,6 +102,16 @@ param (
     # (Dell Command Update, HP Image Assistant, Lenovo System Update)
     [switch]$InstallVendorTool,
 
+    # Installs driver and firmware updates silently with the brand's tool after the apps step
+    # (also installs the tool): HP Image Assistant, Dell Command Update or Lenovo System Update.
+    # BIOS updates are separate (-InstallBiosUpdate).
+    [switch]$InstallDriverUpdates,
+
+    # Installs BIOS updates with the brand's tool as the last step of setup (also installs the tool).
+    # Needs AC power. BitLocker is suspended until the next restart. Lenovo System Update shows a
+    # prompt and restarts the PC within 5 minutes; Dell and HP finish on the next restart.
+    [switch]$InstallBiosUpdate,
+
     # Folder with the brand and McAfee cleanup scripts. Defaults to .\Vendors next to this script.
     [string]$VendorScriptsFolder,
 
@@ -191,10 +201,11 @@ $OptionalSoftware = @(
 # Brand-specific cleanup script and driver/update tool, keyed by -Vendor name.
 # Match is tested against Win32_ComputerSystem.Manufacturer.
 # KeepToolSwitch is passed to the cleanup script when the tool is being installed, so it isn't removed.
+# Drivers names the tool used for silent driver/firmware/BIOS updates: HPIA, DCU or LSU ('' = none).
 $VendorCatalog = @{
-    Dell   = @{ Name = 'Dell';   Match = '^Dell';                     Script = 'Remove-Dell-Bloatware.ps1';   ToolName = 'Dell Command Update';  ToolId = 'Dell.CommandUpdate';  KeepToolSwitch = 'KeepDellCommandUpdate' }
-    HP     = @{ Name = 'HP';     Match = '^(HP(?!E)\b|Hewlett[- ]?Packard(?! Enterprise))'; Script = 'Remove-HP-Bloatware.ps1';     ToolName = 'HP Image Assistant';   ToolId = 'HP.ImageAssistant';   KeepToolSwitch = '' }
-    Lenovo = @{ Name = 'Lenovo'; Match = '^Lenovo';                   Script = 'Remove-Lenovo-Bloatware.ps1'; ToolName = 'Lenovo System Update'; ToolId = 'Lenovo.SystemUpdate'; KeepToolSwitch = '' }
+    Dell   = @{ Name = 'Dell';   Match = '^Dell';                     Script = 'Remove-Dell-Bloatware.ps1';   ToolName = 'Dell Command Update';  ToolId = 'Dell.CommandUpdate';  KeepToolSwitch = 'KeepDellCommandUpdate'; Drivers = 'DCU' }
+    HP     = @{ Name = 'HP';     Match = '^(HP(?!E)\b|Hewlett[- ]?Packard(?! Enterprise))'; Script = 'Remove-HP-Bloatware.ps1';     ToolName = 'HP Image Assistant';   ToolId = 'HP.ImageAssistant';   KeepToolSwitch = ''; Drivers = 'HPIA' }
+    Lenovo = @{ Name = 'Lenovo'; Match = '^Lenovo';                   Script = 'Remove-Lenovo-Bloatware.ps1'; ToolName = 'Lenovo System Update'; ToolId = 'Lenovo.SystemUpdate'; KeepToolSwitch = ''; Drivers = 'LSU' }
 }
 
 # OEM promo shortcuts in the Start menu (regex on the shortcut name, case-insensitive). These are
@@ -1145,6 +1156,314 @@ function Invoke-VendorBloatRemoval {
 
 #endregion
 
+#region ---------- Driver, firmware and BIOS updates ----------
+
+# Each brand's tool ($VendorCatalog Drivers): HPIA = HP Image Assistant, DCU = Dell Command Update,
+# LSU = Lenovo System Update. Two passes: drivers + firmware after the apps step, and BIOS at the
+# very end of setup because BIOS updates restart the PC (Lenovo forces it within 5 minutes).
+
+# HP Image Assistant return codes (HP Image Assistant User Guide, ch. 7, 8th ed. July 2022)
+$HpiaExitCodes = @{
+    0    = 'Updates installed.'
+    256  = 'No updates needed.'
+    257  = 'No updates were selected.'
+    3010 = 'Updates installed; at least one needs a restart.'
+    3020 = 'One or more updates failed to install.'
+    4096 = 'This model is not supported by HP Image Assistant.'
+    4097 = 'The parameters are invalid.'
+    4098 = 'There is no Internet connection.'
+    8192 = 'The operation failed.'
+    8194 = 'The report folder could not be created.'
+    8195 = 'The download folder could not be created.'
+    8196 = 'The supported platforms list download failed.'
+    8197 = 'The KB download failed.'
+    8199 = 'A SoftPaq download failed.'
+    8200 = 'A SoftPaq extraction failed.'
+}
+
+# Dell Command | Update CLI return codes (Dell Command | Update 5.x Reference Guide)
+$DcuExitCodes = @{
+    0    = 'Updates installed.'
+    1    = 'Updates installed; a restart is needed to finish.'
+    2    = 'Unknown application error.'
+    3    = 'This PC is not a Dell.'
+    4    = 'Dell Command Update was not run as administrator.'
+    5    = 'A restart from an earlier update is still pending. Restart, then run it again.'
+    6    = 'Another Dell Command Update window or CLI is already running.'
+    7    = 'This model is not in the Dell Command Update catalog.'
+    8    = 'No update types were selected.'
+    500  = 'No updates needed.'
+    501  = 'Error while checking for updates.'
+    502  = 'The update check was cancelled.'
+    503  = 'Download error while checking for updates (check the network).'
+    1000 = 'Error getting the install result.'
+    1001 = 'The install was cancelled.'
+    1002 = 'Download error during install (check the network).'
+    3000 = 'The Dell Client Management Service is not running.'
+    3001 = 'The Dell Client Management Service is not installed.'
+    3002 = 'The Dell Client Management Service is disabled.'
+    3003 = 'The Dell Client Management Service is busy.'
+    3004 = 'Dell Command Update is installing a self-update.'
+    3005 = 'Dell Command Update is installing pending updates.'
+}
+
+# First existing, validly signed exe from the list
+function Find-SignedExe {
+    param([string[]]$Candidates, [string]$SignerPattern)
+    foreach ($exe in ($Candidates | Where-Object { $_ } | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
+        $sig = Get-AuthenticodeSignature -LiteralPath $exe
+        if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match $SignerPattern) { return $exe }
+        Write-Warning "  Skipping $exe (signature not valid or not from $SignerPattern)."
+    }
+    $null
+}
+
+# HPImageAssistant.exe. The winget package extracts to C:\SWSetup\HPImageAssistant.
+function Find-HPImageAssistant {
+    param([string]$Root = 'C:\SWSetup', [string]$SignerPattern = 'HP Inc')
+    $candidates = @(Join-Path $Root 'HPImageAssistant\HPImageAssistant.exe')
+    if ([IO.Directory]::Exists($Root)) {
+        $candidates += @(Get-ChildItem -LiteralPath $Root -Filter 'HPImageAssistant.exe' -Recurse -Depth 2 -File -ErrorAction SilentlyContinue |
+                         ForEach-Object { $_.FullName })
+    }
+    Find-SignedExe -Candidates $candidates -SignerPattern $SignerPattern
+}
+
+function Find-DellCommandUpdate {
+    param([string]$SignerPattern = 'Dell')
+    Find-SignedExe -SignerPattern $SignerPattern -Candidates @(
+        (Join-Path $env:ProgramFiles 'Dell\CommandUpdate\dcu-cli.exe'),
+        $(if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} 'Dell\CommandUpdate\dcu-cli.exe' }))
+}
+
+function Find-LenovoSystemUpdate {
+    param([string]$SignerPattern = 'Lenovo')
+    Find-SignedExe -SignerPattern $SignerPattern -Candidates @(
+        $(if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} 'Lenovo\System Update\tvsu.exe' }),
+        (Join-Path $env:ProgramFiles 'Lenovo\System Update\tvsu.exe'))
+}
+
+# Starts an update tool and waits. Returns the process, or $null if it couldn't start or timed out
+# (a timed-out tool is left running: stopping an update mid-way isn't safe).
+function Start-UpdateTool {
+    param([string]$Exe, [string]$Arguments, [string]$Name, [double]$TimeoutMinutes)
+    try {
+        $p = @{ FilePath = $Exe; WindowStyle = 'Hidden'; PassThru = $true; ErrorAction = 'Stop' }
+        if ($Arguments) { $p.ArgumentList = $Arguments }
+        $proc = Start-Process @p
+    }
+    catch {
+        Set-Failure "Could not start $Name ($Exe): $($_.Exception.Message)"
+        return $null
+    }
+    if (-not $proc.WaitForExit([int]($TimeoutMinutes * 60 * 1000))) {
+        Write-Warning "  $Name is still running after $TimeoutMinutes minutes. It keeps going in the background; setup continues."
+        return $null
+    }
+    $proc
+}
+
+# True when a laptop is running on battery (BIOS updates need AC power)
+function Test-OnBattery {
+    $batteries = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue)
+    # BatteryStatus 1 = discharging
+    [bool]($batteries | Where-Object { $_.BatteryStatus -eq 1 })
+}
+
+# BIOS updates change what BitLocker measures, so suspend it until the next restart
+# (it resumes on its own after one reboot). Only when protection is on.
+function Suspend-BitLockerOnce {
+    if (-not (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue)) { return }
+    try {
+        $vol = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop
+        if ($vol.ProtectionStatus -eq 'On') {
+            Suspend-BitLocker -MountPoint $env:SystemDrive -RebootCount 1 -ErrorAction Stop | Out-Null
+            Write-Host "  BitLocker on $env:SystemDrive suspended until the next restart (resumes automatically)."
+        }
+    }
+    catch { Write-Warning "  Could not suspend BitLocker: $($_.Exception.Message). The PC may ask for the recovery key after the BIOS update." }
+}
+
+# ---- HP ----
+function Invoke-HPImageAssistant {
+    param(
+        [ValidateSet('Drivers,Firmware', 'BIOS')][string]$Category,
+        [string]$Exe = (Find-HPImageAssistant),
+        [string]$ReportFolder = (Join-Path $LogFolder $(if ($Category -eq 'BIOS') { 'HPIA_BIOS' } else { 'HPIA' })),
+        [string]$DownloadFolder = 'C:\SWSetup\HPIA_Downloads',
+        [double]$TimeoutMinutes = 90
+    )
+
+    if (-not $Exe) {
+        Set-Failure 'HP Image Assistant not found (expected C:\SWSetup\HPImageAssistant). Install it with the driver tool option.'
+        return
+    }
+    foreach ($d in $ReportFolder, $DownloadFolder) {
+        if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+    }
+
+    $hpiaArgs = "/Operation:Analyze /Category:$Category /Selection:All /Action:Install /Silent /AutoCleanup " +
+                "/ReportFolder:`"$ReportFolder`" /SoftPaqDownloadFolder:`"$DownloadFolder`""
+    Write-Host "  Running HP Image Assistant ($Category), up to $TimeoutMinutes minutes. Report: $ReportFolder"
+    $proc = Start-UpdateTool -Exe $Exe -Arguments $hpiaArgs -Name 'HP Image Assistant' -TimeoutMinutes $TimeoutMinutes
+    if ($proc -isnot [Diagnostics.Process]) { return }
+
+    $code = $proc.ExitCode
+    $text = if ($HpiaExitCodes.ContainsKey($code)) { $HpiaExitCodes[$code] } else { 'Unknown result.' }
+    switch ($code) {
+        { $_ -in 0, 256, 257 } { Write-Host "  $text" -ForegroundColor Green }
+        3010 { Write-Host "  $text" -ForegroundColor Green; $script:RebootRequired = $true }
+        4096 { Write-Warning "  $text It covers HP business PCs; get updates for this model from Windows Update or HP's support site." }
+        default { Set-Failure "HP Image Assistant exited with code ${code}: $text See $ReportFolder." }
+    }
+}
+
+# ---- Dell ----
+function Invoke-DellCommandUpdate {
+    param(
+        [ValidateSet('driver,firmware', 'bios')][string]$UpdateType,
+        [string]$Exe = (Find-DellCommandUpdate),
+        [string]$LogFile = (Join-Path $LogFolder $(if ($UpdateType -eq 'bios') { 'DellCommandUpdate_BIOS.log' } else { 'DellCommandUpdate_Drivers.log' })),
+        [double]$TimeoutMinutes = 90
+    )
+
+    if (-not $Exe) {
+        Set-Failure 'Dell Command Update not found (expected dcu-cli.exe in Program Files\Dell\CommandUpdate). Install it with the driver tool option.'
+        return
+    }
+
+    # -reboot=disable: setup restarts at the end. For BIOS, Dell Command Update suspends BitLocker itself
+    # (without -autoSuspendBitLocker=enable it skips BIOS updates on BitLocker PCs).
+    $dcuArgs = "/applyUpdates -updateType=$UpdateType -silent -reboot=disable -outputLog=`"$LogFile`""
+    if ($UpdateType -eq 'bios') { $dcuArgs += ' -autoSuspendBitLocker=enable' }
+    Write-Host "  Running Dell Command Update ($UpdateType), up to $TimeoutMinutes minutes. Log: $LogFile"
+    $proc = Start-UpdateTool -Exe $Exe -Arguments $dcuArgs -Name 'Dell Command Update' -TimeoutMinutes $TimeoutMinutes
+    if ($proc -isnot [Diagnostics.Process]) { return }
+
+    $code = $proc.ExitCode
+    $text = if ($DcuExitCodes.ContainsKey($code)) { $DcuExitCodes[$code] } else { 'Unknown result.' }
+    switch ($code) {
+        { $_ -in 0, 500 } { Write-Host "  $text" -ForegroundColor Green }
+        1 { Write-Host "  $text" -ForegroundColor Green; $script:RebootRequired = $true }
+        5 { Write-Warning "  $text"; $script:RebootRequired = $true }
+        { $_ -in 3, 7 } { Write-Warning "  $text Get updates for this model from Windows Update or Dell's support site." }
+        default { Set-Failure "Dell Command Update exited with code ${code}: $text See $LogFile." }
+    }
+}
+
+# ---- Lenovo ----
+# System Update (5.07.0032 and later) ignores arguments after /CM and reads them from the
+# AdminCommandLine policy value, so set it for this run and put back what was there before.
+# Reference: docs.lenovocdrt.com System Update Suite Deployment Guide, Command Line Reference.
+function Invoke-LenovoSystemUpdate {
+    param(
+        [ValidateSet('Drivers', 'BIOS')][string]$Kind,
+        [string]$Exe = (Find-LenovoSystemUpdate),
+        [string]$PolicyRoot = 'HKLM:\SOFTWARE\Policies',
+        [double]$TimeoutMinutes = 90,
+        [string[]]$WaitForProcess = @('Tvsukernel', 'tvsu')
+    )
+
+    if (-not $Exe) {
+        Set-Failure 'Lenovo System Update not found (expected tvsu.exe in Program Files (x86)\Lenovo\System Update). Install it with the driver tool option.'
+        return
+    }
+
+    # Package types: 2 = driver, 3 = BIOS, 4 = firmware. Reboot types: 3 = needs a restart
+    # (held off by -noreboot); 1, 4, 5 = the update or System Update restarts the PC itself (BIOS and
+    # most firmware are type 5: a prompt and a forced restart within 5 minutes). Drivers pass
+    # takes only updates that don't force a restart; the BIOS pass takes the rest.
+    $cmdLine = if ($Kind -eq 'BIOS') {
+        '/CM -search A -action INSTALL -packagetypes 3,4 -includerebootpackages 1,3,4,5 -noicon -nolicense'
+    }
+    else {
+        '/CM -search A -action INSTALL -packagetypes 2,4 -includerebootpackages 3 -noreboot -noicon -nolicense'
+    }
+
+    # Create only the keys that are missing, and remember the topmost one to remove afterwards
+    $segments = 'Lenovo', 'System Update', 'UserSettings', 'General'
+    $path = $PolicyRoot; $created = $null
+    foreach ($seg in $segments) {
+        $path = Join-Path $path $seg
+        if (-not (Test-Path -LiteralPath $path)) {
+            New-Item -Path $path -Force | Out-Null
+            if (-not $created) { $created = $path }
+        }
+    }
+    $old = (Get-ItemProperty -LiteralPath $path -Name 'AdminCommandLine' -ErrorAction SilentlyContinue).AdminCommandLine
+
+    try {
+        Set-ItemProperty -LiteralPath $path -Name 'AdminCommandLine' -Value $cmdLine -Type String
+        Write-Host "  Running Lenovo System Update ($Kind), up to $TimeoutMinutes minutes."
+        Write-Host "  Command line (AdminCommandLine policy): $cmdLine"
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $proc = Start-UpdateTool -Exe $Exe -Arguments '/CM' -Name 'Lenovo System Update' -TimeoutMinutes $TimeoutMinutes
+        if ($proc -isnot [Diagnostics.Process]) { return }
+        # tvsu.exe can hand the work to another process; wait for those too
+        while ((Get-Process -Name $WaitForProcess -ErrorAction SilentlyContinue) -and $sw.Elapsed.TotalMinutes -lt $TimeoutMinutes) {
+            Start-Sleep -Seconds 5
+        }
+        if (Get-Process -Name $WaitForProcess -ErrorAction SilentlyContinue) {
+            Write-Warning "  Lenovo System Update is still running after $TimeoutMinutes minutes. It keeps going in the background; setup continues."
+            return
+        }
+        # Lenovo doesn't document tvsu.exe exit codes, so only 0 is reported as clean
+        if ($proc.ExitCode -eq 0) { Write-Host '  Lenovo System Update finished. Installed updates are listed in System Update > Update history.' -ForegroundColor Green }
+        else { Write-Warning "  Lenovo System Update exited with code $($proc.ExitCode). Check System Update > Update history." }
+        if ($Kind -eq 'Drivers') { $script:RebootRequired = $true }   # type 3 updates wait for a restart
+    }
+    finally {
+        # Put the policy back the way it was
+        if ($created) { Remove-Item -LiteralPath $created -Recurse -Force -ErrorAction SilentlyContinue }
+        elseif ($null -ne $old) { Set-ItemProperty -LiteralPath $path -Name 'AdminCommandLine' -Value $old -Type String }
+        else { Remove-ItemProperty -LiteralPath $path -Name 'AdminCommandLine' -ErrorAction SilentlyContinue }
+    }
+}
+
+# Drivers + firmware (after the apps step)
+function Invoke-DriverUpdate {
+    param($Device)
+
+    Write-Section "Driver and firmware updates ($($Device.Info.Name))"
+    switch ($Device.Info.Drivers) {
+        'HPIA'  { Invoke-HPImageAssistant -Category 'Drivers,Firmware' }
+        'DCU'   { Invoke-DellCommandUpdate -UpdateType 'driver,firmware' }
+        'LSU'   {
+            Write-Host '  Firmware that forces a restart is left for the BIOS update option.'
+            Invoke-LenovoSystemUpdate -Kind 'Drivers'
+        }
+        default { Write-Warning "  Silent driver updates aren't set up for $($Device.Info.Name). Run $($Device.Info.ToolName) by hand." }
+    }
+}
+
+# BIOS (last step of setup)
+function Invoke-BiosUpdate {
+    param($Device)
+
+    Write-Section "BIOS update ($($Device.Info.Name))"
+    if (-not $Device.Info.Drivers) {
+        Write-Warning "  BIOS updates aren't set up for $($Device.Info.Name). Run $($Device.Info.ToolName) by hand."
+        return
+    }
+    if (Test-OnBattery) {
+        Set-Failure 'BIOS update skipped: the PC is running on battery. Plug in the charger and run the BIOS update again.'
+        return
+    }
+    switch ($Device.Info.Drivers) {
+        'HPIA' { Suspend-BitLockerOnce; Invoke-HPImageAssistant -Category 'BIOS' }
+        'DCU'  { Invoke-DellCommandUpdate -UpdateType 'bios' }   # suspends BitLocker itself
+        'LSU'  {
+            Write-Warning '  Lenovo System Update prompts before BIOS/firmware updates and restarts the PC within 5 minutes.'
+            Suspend-BitLockerOnce
+            Invoke-LenovoSystemUpdate -Kind 'BIOS'
+            $script:RebootRequired = $true
+        }
+    }
+}
+
+#endregion
+
 #region ---------- McAfee ----------
 
 $McAfeeScriptName = 'Remove_McAfee_ConsumerExtras.ps1'
@@ -1722,6 +2041,8 @@ try {
     $device        = Get-DeviceVendor -Override $Vendor
     $doVendorBloat = [bool]$RemoveVendorBloat
     $doVendorTool  = [bool]$InstallVendorTool
+    $doDrivers     = [bool]$InstallDriverUpdates
+    $doBios        = [bool]$InstallBiosUpdate
     $doMcAfee      = [bool]$RemoveMcAfee
     $mcafeeClose   = [bool]$McAfeeCloseBrowsers
     $doWin11Debloat = [bool]$RunWin11Debloat
@@ -1770,6 +2091,13 @@ try {
             if (-not $doVendorTool -and $info.ToolId -notin @($selectedOptional | ForEach-Object { $_.Id })) {
                 $doVendorTool = Read-YesNo "Install $($info.ToolName)?"
             }
+            if (-not $doDrivers -and $info.Drivers) {
+                $doDrivers = Read-YesNo "Install $($info.Name) driver and firmware updates silently with $($info.ToolName)? (BIOS not included)"
+            }
+            if (-not $doBios -and $info.Drivers) {
+                $restart = if ($info.Drivers -eq 'LSU') { 'Lenovo System Update restarts the PC within 5 minutes' } else { 'it finishes on the next restart' }
+                $doBios = Read-YesNo "Install BIOS updates with $($info.ToolName) at the end of setup? (Needs AC power; BitLocker is suspended for one restart; $restart)"
+            }
         }
         else {
             Write-Host "`nThis PC: '$($device.Manufacturer)'. No Dell/HP/Lenovo cleanup or driver tool applies (use -Vendor to force one)."
@@ -1801,11 +2129,20 @@ try {
     }
 
     # Brand options only apply to a recognised brand
-    if (-not $device.Key -and ($doVendorBloat -or $doVendorTool)) {
-        Write-Warning "Manufacturer '$($device.Manufacturer)' is not Dell, HP or Lenovo. Skipping brand cleanup and driver tool (use -Vendor to force one)."
+    if (-not $device.Key -and ($doVendorBloat -or $doVendorTool -or $doDrivers -or $doBios)) {
+        Write-Warning "Manufacturer '$($device.Manufacturer)' is not Dell, HP or Lenovo. Skipping brand cleanup, driver tool and driver/BIOS updates (use -Vendor to force one)."
         $doVendorBloat = $false
         $doVendorTool  = $false
+        $doDrivers     = $false
+        $doBios        = $false
     }
+    if (($doDrivers -or $doBios) -and -not $device.Info.Drivers) {
+        Write-Warning "Silent driver/BIOS updates aren't set up for $($device.Info.Name). Skipping them."
+        $doDrivers = $false
+        $doBios    = $false
+    }
+    # Driver and BIOS updates need the brand tool, so install it too (winget skips it if already there)
+    if ($doDrivers -or $doBios) { $doVendorTool = $true }
 
     # Picking the tool from the optional apps list counts as installing it
     if ($device.Key -and $device.Info.ToolId -in @($selectedOptional | ForEach-Object { $_.Id })) { $doVendorTool = $true }
@@ -1827,6 +2164,8 @@ try {
         Write-Host "Manufacturer:   $($device.Info.Name) ($($device.Manufacturer) $($device.Model))"
         Write-Host "Brand cleanup:  $doVendorBloat"
         Write-Host "Driver tool:    $(if ($doVendorTool) { $device.Info.ToolName } else { 'False' })"
+        Write-Host "Driver updates: $(if ($doDrivers) { 'True (drivers and firmware)' } else { 'False' })"
+        Write-Host "BIOS update:    $(if ($doBios) { 'True (last step)' } else { 'False' })"
     }
     else {
         Write-Host "Manufacturer:   $($device.Manufacturer) (no brand options)"
@@ -1850,6 +2189,8 @@ try {
     # Before app installs, since Smart App Control can block some installers
     if ($doSac) { Disable-SmartAppControl } else { Write-Host "`nSmart App Control not changed." }
     if ('Apps'          -notin $SkipStep) { Install-Application -Required $RequiredApps -Optional $selectedOptional }
+    # After the apps step, which installs the brand tool
+    if ($doDrivers) { Invoke-DriverUpdate -Device $device }
     if ('Power'         -notin $SkipStep) { Set-PowerSetting }
     if ('Startup'       -notin $SkipStep) { Disable-StartupApp }
     if ($doWin11Debloat) { Invoke-Win11Debloat -Folder $VendorScriptsFolder -Options $debloatOptions }
@@ -1864,8 +2205,17 @@ try {
     if ($doOffice) { Install-Office -Folder $OfficeFolder -ConfigFile $OfficeConfigFile }
     else           { Write-Host "`nMicrosoft 365 not installed." }
 
+    # BIOS last of the automatic steps: it restarts the PC (Lenovo within 5 minutes)
+    if ($doBios) { Invoke-BiosUpdate -Device $device }
+
     # Last, so its window and any restart prompt don't interrupt the rest of setup
-    if ($script:McAfeeWpsUninstaller) { Start-McAfeeWpsUninstaller -Uninstaller $script:McAfeeWpsUninstaller }
+    if ($script:McAfeeWpsUninstaller) {
+        if ($doBios -and $device.Info.Drivers -eq 'LSU') {
+            # Lenovo's BIOS restart would cut the McAfee uninstall short
+            Write-Warning 'McAfee still needs uninstalling. After the BIOS restart, uninstall McAfee from Settings > Apps > Installed apps, restart, then run Vendors\Remove_McAfee_ConsumerExtras.ps1 again.'
+        }
+        else { Start-McAfeeWpsUninstaller -Uninstaller $script:McAfeeWpsUninstaller }
+    }
 }
 catch {
     Set-Failure "Unexpected error: $($_.Exception.Message)"

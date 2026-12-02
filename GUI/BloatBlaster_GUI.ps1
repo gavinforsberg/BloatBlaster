@@ -261,6 +261,8 @@ function Read-BloatBlasterScript {
         SupportsGui      = $params.ContainsKey('Unattended') -and $params.ContainsKey('SkipStep')
         SupportsSac      = $params.ContainsKey('DisableSmartAppControl')
         SupportsVendor   = $params.ContainsKey('RemoveVendorBloat') -and $params.ContainsKey('InstallVendorTool') -and $vendorCatalog
+        SupportsDrivers  = $params.ContainsKey('InstallDriverUpdates')
+        SupportsBios     = $params.ContainsKey('InstallBiosUpdate')
         VendorCatalog    = $vendorCatalog
         SupportsMcAfee   = $params.ContainsKey('RemoveMcAfee') -and $params.ContainsKey('McAfeeCloseBrowsers')
         SupportsW11      = $params.ContainsKey('RunWin11Debloat') -and $params.ContainsKey('Win11DebloatOptions')
@@ -299,6 +301,7 @@ $StepDefs = @(
     @{ Key = 'VendorBloat';   Name = 'Brand bloatware'; Section = 'Manufacturer bloatware*';       Box = 'OptVendorBloat' }
     @{ Key = 'SmartAppControl'; Name = 'Smart App Control'; Section = 'Smart App Control';         Box = 'OptSmartApp' }
     @{ Key = 'Apps';          Name = 'Apps';            Section = 'Application installs*';        Box = 'StepApps' }
+    @{ Key = 'Drivers';       Name = 'Drivers & firmware'; Section = 'Driver and firmware updates*'; Box = 'OptVendorDrivers' }
     @{ Key = 'Power';         Name = 'Power';           Section = 'Power settings';                Box = 'StepPower' }
     @{ Key = 'Startup';       Name = 'Startup apps';    Section = 'Disabling startup apps*';      Box = 'StepStartup' }
     @{ Key = 'Win11Debloat';  Name = 'Win11Debloat';    Section = 'Win11Debloat';                  Box = 'OptWin11Debloat' }
@@ -308,6 +311,7 @@ $StepDefs = @(
     @{ Key = 'RestorePoint';  Name = 'Restore point';   Section = 'System Restore point';          Box = 'StepRestorePoint' }
     @{ Key = 'Agents';        Name = 'Agents';          Section = 'Management agents';             Box = 'StepAgents' }
     @{ Key = 'Office';        Name = 'Microsoft 365';   Section = 'Microsoft 365';                 Box = 'OptOffice' }
+    @{ Key = 'Bios';          Name = 'BIOS update';     Section = 'BIOS update*';                  Box = 'OptVendorBios' }
 )
 # Steps the script can skip via -SkipStep (the rest are opt-in switches)
 $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Startup', 'DiskCleanup', 'RestorePoint', 'Agents'
@@ -493,6 +497,14 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                 <CheckBox x:Name="OptVendorTool" Style="{StaticResource StepBox}">
                   <StackPanel Margin="4,0,0,0"><TextBlock x:Name="VendorToolTitle" Text="Install driver/update tool" FontWeight="SemiBold"/>
                     <TextBlock x:Name="VendorToolHint" Style="{StaticResource Hint}"/></StackPanel>
+                </CheckBox>
+                <CheckBox x:Name="OptVendorDrivers" Style="{StaticResource StepBox}">
+                  <StackPanel Margin="4,0,0,0"><TextBlock x:Name="VendorDriversTitle" Text="Install driver and firmware updates" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="VendorDriversHint" Style="{StaticResource Hint}"/></StackPanel>
+                </CheckBox>
+                <CheckBox x:Name="OptVendorBios" Style="{StaticResource StepBox}">
+                  <StackPanel Margin="4,0,0,0"><TextBlock x:Name="VendorBiosTitle" Text="Install BIOS updates" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="VendorBiosHint" Style="{StaticResource Hint}"/></StackPanel>
                 </CheckBox>
 
                 <TextBlock Style="{StaticResource Section}" Text="MCAFEE"/>
@@ -862,11 +874,12 @@ function Update-VendorOption {
     }
     $state.VendorInfo = $info
 
-    $boxes = $ui.OptVendorBloat, $ui.OptVendorTool
+    $boxes = $ui.OptVendorBloat, $ui.OptVendorTool, $ui.OptVendorDrivers, $ui.OptVendorBios
+    $hints = 'VendorBloatHint', 'VendorToolHint', 'VendorDriversHint', 'VendorBiosHint'
     if (-not ($state.Script -and $state.Script.SupportsVendor)) {
         foreach ($b in $boxes) { $b.IsChecked = $false; $b.IsEnabled = $false }
         $ui.VendorInfo.Text = "This PC: $($dev.Manufacturer) $($dev.Model). This version of the script has no manufacturer options."
-        $ui.VendorBloatHint.Text = ''; $ui.VendorToolHint.Text = ''
+        foreach ($h in $hints) { $ui[$h].Text = '' }
         return
     }
     if (-not $info) {
@@ -874,8 +887,38 @@ function Update-VendorOption {
         $ui.VendorInfo.Text      = "This PC: $($dev.Manufacturer) $($dev.Model). Not Dell, HP or Lenovo, so there's nothing brand-specific to do."
         $ui.VendorBloatTitle.Text = 'Remove brand bloatware'
         $ui.VendorToolTitle.Text  = 'Install driver/update tool'
-        $ui.VendorBloatHint.Text = ''; $ui.VendorToolHint.Text = ''
+        $ui.VendorDriversTitle.Text = 'Install driver and firmware updates'
+        $ui.VendorBiosTitle.Text  = 'Install BIOS updates'
+        foreach ($h in $hints) { $ui[$h].Text = '' }
         return
+    }
+
+    # Silent driver/firmware and BIOS updates: brands whose catalog entry names a tool (Drivers)
+    $ui.VendorDriversTitle.Text = "Install $($info.Name) driver and firmware updates"
+    $ui.VendorBiosTitle.Text    = "Install $($info.Name) BIOS updates"
+    if ($state.Script.SupportsDrivers -and $info.Drivers) {
+        $ui.OptVendorDrivers.IsEnabled = $true
+        $ui.VendorDriversHint.Text = "Runs $($info.ToolName) silently after the apps install (also installs it). No BIOS." +
+            $(if ($info.Drivers -eq 'LSU') { ' Firmware that forces a restart is left for the BIOS option.' } else { '' })
+    }
+    else {
+        $ui.OptVendorDrivers.IsChecked = $false; $ui.OptVendorDrivers.IsEnabled = $false
+        $ui.VendorDriversHint.Text = if ($state.Script.SupportsDrivers) { "Not set up for $($info.Name). Run $($info.ToolName) by hand." }
+                                     else { 'This version of the script has no driver update option.' }
+    }
+    if ($state.Script.SupportsBios -and $info.Drivers) {
+        $ui.OptVendorBios.IsEnabled = $true
+        $restart = switch ($info.Drivers) {
+            'LSU'   { 'Lenovo System Update shows a prompt and restarts the PC within 5 minutes (firmware that needs a restart is included).' }
+            'DCU'   { 'Finishes on the next restart; Dell Command Update suspends BitLocker itself.' }
+            default { 'Finishes on the next restart.' }
+        }
+        $ui.VendorBiosHint.Text = "Last step of setup. Needs AC power; BitLocker is suspended for one restart. $restart"
+    }
+    else {
+        $ui.OptVendorBios.IsChecked = $false; $ui.OptVendorBios.IsEnabled = $false
+        $ui.VendorBiosHint.Text = if ($state.Script.SupportsBios) { "Not set up for $($info.Name). Run $($info.ToolName) by hand." }
+                                  else { 'This version of the script has no BIOS update option.' }
     }
 
     $ui.VendorInfo.Text       = "This PC: $($dev.Manufacturer) $($dev.Model)"
@@ -1251,6 +1294,8 @@ function Start-Setup {
         $what = @()
         if (Get-StepEnabled 'VendorBloat') { $what += "remove bloatware ($($vi.Script))" }
         if ($ui.OptVendorTool.IsChecked)   { $what += "install $($vi.ToolName)" }
+        if (Get-StepEnabled 'Drivers')     { $what += 'install driver and firmware updates silently' }
+        if (Get-StepEnabled 'Bios')        { $what += $(if ($vi.Drivers -eq 'LSU') { 'install BIOS updates at the end (the PC restarts within 5 minutes)' } else { 'install BIOS updates at the end (finishes on restart)' }) }
         $msg += "$($vi.Name): $($what -join ', ').`n"
     }
     if ((Get-StepEnabled 'SmartAppControl')) { $msg += "Note: Smart App Control will be turned off. It usually can't be turned back on without reinstalling Windows.`n" }
@@ -1281,6 +1326,8 @@ function Start-Setup {
     if (Get-StepEnabled 'McAfee')          { $parts += '-RemoveMcAfee'; if ($ui.OptMcAfeeClose.IsChecked) { $parts += '-McAfeeCloseBrowsers' } }
     if (Get-StepEnabled 'VendorBloat')     { $parts += '-RemoveVendorBloat' }
     if ($ui.OptVendorTool.IsChecked)       { $parts += '-InstallVendorTool' }
+    if (Get-StepEnabled 'Drivers')         { $parts += '-InstallDriverUpdates' }
+    if (Get-StepEnabled 'Bios')            { $parts += '-InstallBiosUpdate' }
 
     $launcher = Join-Path $env:TEMP ("BloatBlaster_GUI_{0:yyyyMMdd_HHmmss}.ps1" -f (Get-Date))
     $body = @(
@@ -1351,24 +1398,36 @@ foreach ($b in $stepBoxes) { $ui[$b].Add_Click({ Update-StepSelection }) }
 
 # App installs need WinGet (these run before the generic handler above, then it refreshes)
 $ui.StepApps.Add_Click({
-    if ($ui.StepApps.IsChecked) { $ui.StepWinGet.IsChecked = $true } else { $ui.OptVendorTool.IsChecked = $false }
+    if ($ui.StepApps.IsChecked) { $ui.StepWinGet.IsChecked = $true } else { $ui.OptVendorTool.IsChecked = $false; $ui.OptVendorDrivers.IsChecked = $false; $ui.OptVendorBios.IsChecked = $false }
     Update-StepSelection
 })
 $ui.StepWinGet.Add_Click({
-    if (-not $ui.StepWinGet.IsChecked) { $ui.StepApps.IsChecked = $false; $ui.OptVendorTool.IsChecked = $false }
+    if (-not $ui.StepWinGet.IsChecked) { $ui.StepApps.IsChecked = $false; $ui.OptVendorTool.IsChecked = $false; $ui.OptVendorDrivers.IsChecked = $false; $ui.OptVendorBios.IsChecked = $false }
     Update-StepSelection
 })
 # The driver tool installs in the Apps step, which needs WinGet
 $ui.OptVendorTool.Add_Click({
     if ($ui.OptVendorTool.IsChecked) { $ui.StepApps.IsChecked = $true; $ui.StepWinGet.IsChecked = $true }
+    else { $ui.OptVendorDrivers.IsChecked = $false; $ui.OptVendorBios.IsChecked = $false }
     Update-StepSelection
 })
+# Driver and BIOS updates use the driver tool
+foreach ($box in 'OptVendorDrivers', 'OptVendorBios') {
+    $ui[$box].Add_Click({
+        if ($this.IsChecked) { $ui.OptVendorTool.IsChecked = $true; $ui.StepApps.IsChecked = $true; $ui.StepWinGet.IsChecked = $true }
+        Update-StepSelection
+    })
+}
 
 # "Close browsers" only applies when McAfee removal is ticked
 $ui.OptMcAfee.Add_Click({ Update-McAfeeOption })
 
 # Select all skips options that are greyed out on this PC
-$ui.StepsAll.Add_Click({  foreach ($b in $stepBoxes) { if ($ui[$b].IsEnabled) { $ui[$b].IsChecked = $true } };  Update-McAfeeOption; Update-StepSelection })
+$ui.StepsAll.Add_Click({
+    foreach ($b in $stepBoxes) { if ($ui[$b].IsEnabled) { $ui[$b].IsChecked = $true } }
+    if ($ui.OptVendorDrivers.IsChecked -or $ui.OptVendorBios.IsChecked) { $ui.OptVendorTool.IsChecked = $true }
+    Update-McAfeeOption; Update-StepSelection
+})
 $ui.StepsNone.Add_Click({ foreach ($b in $stepBoxes) { $ui[$b].IsChecked = $false }; $ui.OptVendorTool.IsChecked = $false; Update-McAfeeOption; Update-StepSelection })
 
 # Checklist clicks bubble up from the item checkboxes

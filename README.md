@@ -11,6 +11,8 @@ Automated process to prep computers for customer delivery.
 - Optionally removes McAfee apps, Store packages and McAfee browser extensions (Chrome, Edge, Firefox)
 - Detects Dell / HP / Lenovo and optionally runs that brand's cleanup script and installs its
   driver/update tool (Dell Command Update, HP Image Assistant, Lenovo System Update)
+- Optionally installs driver and firmware updates with that tool after the apps step, and BIOS
+  updates as the very last step (separate options)
 - Optionally turns off Smart App Control
 - Installs Chrome, Firefox and Adobe Acrobat Reader, plus any optional apps you pick, then upgrades everything
 - Power plan: high performance, no sleep on AC, lid/button actions, Fast Startup off
@@ -77,7 +79,7 @@ To skip the questions entirely, pass the answers as parameters:
 ```
 
 Unattended parameters: `-OptionalAppIds`, `-ResetTaskbar`, `-SetTimeZone`, `-InstallOffice`,
-`-DisableSmartAppControl`, `-RunWin11Debloat`, `-Win11DebloatOptions`, `-RemoveMcAfee`, `-McAfeeCloseBrowsers`, `-RemoveVendorBloat`, `-InstallVendorTool`, `-Vendor` (Auto, Dell, HP,
+`-DisableSmartAppControl`, `-RunWin11Debloat`, `-Win11DebloatOptions`, `-RemoveMcAfee`, `-McAfeeCloseBrowsers`, `-RemoveVendorBloat`, `-InstallVendorTool`, `-InstallDriverUpdates`, `-InstallBiosUpdate`, `-Vendor` (Auto, Dell, HP,
 Lenovo; Auto detects the brand), and `-SkipStep` (WinGet, WindowsUpdate, Bloatware, Apps, Power, Startup,
 DiskCleanup, RestorePoint, Agents). Paths: `-LogFolder`, `-AgentsFolder`, `-OfficeFolder`,
 `-OfficeConfigFile`, `-VendorScriptsFolder`.
@@ -91,6 +93,50 @@ the other apps, after the cleanup. On Dell, `-KeepDellCommandUpdate` is passed t
 script whenever Dell Command Update is being installed, so the cleanup doesn't remove it.
 
 Brands, scripts and tools are listed in `$VendorCatalog` in `BloatBlaster.ps1`.
+
+### Driver, firmware and BIOS updates
+
+Two options, each also installs the brand's tool (winget skips it if it's already there):
+
+- `-InstallDriverUpdates` (GUI: **Install <brand> driver and firmware updates**) runs right after
+  the Apps step.
+- `-InstallBiosUpdate` (GUI: **Install <brand> BIOS updates**) runs as the very last step, after
+  Microsoft 365, because BIOS updates restart the PC. It's skipped (with a warning) if the PC is on
+  battery. BitLocker is suspended until the next restart (it resumes on its own).
+
+Each tool is only run if it's signed by its vendor. The tool is chosen by `Drivers` in `$VendorCatalog`.
+
+| Brand | Tool and location | Drivers + firmware | BIOS |
+|---|---|---|---|
+| HP | HP Image Assistant, `C:\SWSetup\HPImageAssistant\HPImageAssistant.exe` | `/Operation:Analyze /Category:Drivers,Firmware /Selection:All /Action:Install /Silent /AutoCleanup` | Same with `/Category:BIOS` |
+| Dell | Dell Command Update, `Program Files\Dell\CommandUpdate\dcu-cli.exe` | `/applyUpdates -updateType=driver,firmware -silent -reboot=disable` | `-updateType=bios ... -autoSuspendBitLocker=enable` |
+| Lenovo | Lenovo System Update, `Program Files (x86)\Lenovo\System Update\tvsu.exe` | `-packagetypes 2,4 -includerebootpackages 3 -noreboot` | `-packagetypes 3,4 -includerebootpackages 1,3,4,5` |
+
+Logs and reports: `C:\Installs\BloatBlaster_Logs\HPIA`, `HPIA_BIOS`, `DellCommandUpdate_Drivers.log`
+and `DellCommandUpdate_BIOS.log`. Each tool gets up to 90 minutes, then is left running in the
+background.
+
+**HP.** HP Image Assistant is a self-extractor with no Start menu entry. Return codes follow HP's
+user guide: 0, 256 (nothing needed) and 257 are fine, 3010 means a restart is needed, 3020 means an
+update failed. 4096 means the model isn't supported (it covers HP business PCs, so consumer models
+may get this) and is only a warning.
+
+**Dell.** Return codes follow the Dell Command | Update 5.x reference: 0 and 500 (nothing needed)
+are fine, 1 means a restart is needed, 5 means an earlier restart is still pending, 3 / 7 (not a
+Dell / model not in the catalog) are warnings. For BIOS, `-autoSuspendBitLocker=enable` lets Dell
+Command Update suspend BitLocker itself; without it, it skips BIOS updates on BitLocker PCs.
+
+**Lenovo.** System Update 5.07 and later ignores arguments after `/CM` and reads them from the
+`AdminCommandLine` policy (`HKLM\SOFTWARE\Policies\Lenovo\System Update\UserSettings\General`). The
+script sets it for the run and then puts back whatever was there. Package types: 2 = driver,
+3 = BIOS, 4 = firmware. BIOS and most firmware are reboot type 5: System Update always prompts first
+and restarts the PC within 5 minutes, and `-noreboot` can't stop it. So the drivers pass only takes
+updates that don't force a restart, and firmware that does goes with the BIOS option. Lenovo
+doesn't document tvsu.exe exit codes, so only 0 is reported as clean; check System Update >
+Update history. If McAfee still needs its manual uninstall, the script doesn't open it before a
+Lenovo BIOS restart and says to do it afterwards instead.
+
+Not handled: BIOS passwords. A PC with a BIOS admin password needs the update run by hand.
 
 ## McAfee removal
 
