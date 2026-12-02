@@ -82,7 +82,12 @@ param (
     # winget IDs from the optional software list to install (unattended only)
     [string[]]$OptionalAppIds = @(),
 
+    # Clears the taskbar and pins only File Explorer, Firefox and PowerShell (account running setup
+    # and new user profiles)
     [switch]$ResetTaskbar,
+
+    # Turns off recent files and "Show mobile device" in the Start menu (account running setup)
+    [switch]$CleanStartMenu,
     [switch]$SetTimeZone,
     [switch]$InstallOffice,
 
@@ -164,16 +169,13 @@ $OptionalSoftware = @(
     @{ Name = 'CopyTrans';            Id = 'CopyTrans.Studio' }
     @{ Name = 'Creative Cloud';       Id = 'Adobe.CreativeCloud' }
     @{ Name = 'CrystalDiskInfo';      Id = 'CrystalDewWorld.CrystalDiskInfo.KureiKeiEdition' }
-    @{ Name = 'Dell Command Update';      Id = 'Dell.CommandUpdate' }
     @{ Name = 'Dropbox';              Id = 'Dropbox.Dropbox' }
     @{ Name = 'DuckDuckGo';           Id = 'DuckDuckGo.DesktopBrowser' }
     @{ Name = 'Eraser';               Id = 'Eraser.Eraser' }
     @{ Name = 'Git';                  Id = 'Git.Git' }
     @{ Name = 'Google Earth Pro';     Id = 'Google.EarthPro' }
     @{ Name = 'GoTo';                 Id = 'GoTo.GoTo' }
-    @{ Name = 'HP Image Assistant';   Id = 'HP.ImageAssistant' }
     @{ Name = 'iTunes';               Id = 'Apple.iTunes' }
-    @{ Name = 'Lenovo System Update'; Id = 'Lenovo.SystemUpdate' }
     @{ Name = 'Nano Text Editor';     Id = 'GNU.Nano' }
     @{ Name = 'Nmap';                 Id = 'Insecure.Nmap' }
     @{ Name = 'OpenVPN Connect';      Id = 'OpenVPNTechnologies.OpenVPNConnect' }
@@ -1054,21 +1056,134 @@ function Disable-StartupApp {
 
 #region ---------- Taskbar / time zone ----------
 
-# Clears all taskbar pins for the current user. Windows restores its default pins.
-function Reset-TaskbarPin {
-    Write-Section 'Resetting taskbar pins'
+# ---- Start menu ----
+# Turns off, for the account running setup:
+#  - recent files in Start's Recommended section (also recent files in File Explorer and Jump
+#    Lists: Settings > Personalization > Start > "Show recommended files...")
+#  - "Show mobile device in Start" (Phone Link companion pane)
+function Set-StartMenuCleanup {
+    param([string]$Root = 'HKCU:')
 
-    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+    Write-Section 'Start menu'
+    $settings = @(
+        @{ Label = 'Recent files in Start, File Explorer and Jump Lists'; Path = "$Root\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name = 'Start_TrackDocs'; Value = 0 }
+        @{ Label = "'Show mobile device in Start'";                       Path = "$Root\Software\Microsoft\Windows\CurrentVersion\Start\Companions\Microsoft.YourPhone_8wekyb3d8bbwe"; Name = 'IsEnabled'; Value = 0 }
+    )
+    foreach ($s in $settings) {
+        try {
+            Set-RegistryValue -Path $s.Path -Name $s.Name -Value $s.Value
+            Write-Host "  $($s.Label): off" -ForegroundColor Green
+        }
+        catch { Set-Failure "Could not turn off $($s.Label): $($_.Exception.Message)" }
+    }
+    Write-Host '  Takes effect when Explorer restarts (the taskbar and Win11Debloat steps restart it) or at the next sign-in.'
+}
 
-    $pinFolder = "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
-    if (Test-Path $pinFolder) { Remove-Item "$pinFolder\*" -Force -ErrorAction SilentlyContinue }
-    Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband' -Recurse -ErrorAction SilentlyContinue
+# ---- Taskbar ----
+# Pinned apps in order, left to right. File Explorer and Windows PowerShell have fixed app IDs
+# (PowerShell's is the System32 known-folder GUID + its path; its shortcut name differs between
+# Windows builds). Firefox is pinned by its Start menu shortcut (installed in the Apps step).
+function Get-TaskbarPin {
+    param(
+        [string]$CommonPrograms = (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'),
+        [string]$UserPrograms   = (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs')
+    )
+    # (a plain array: @() around a generic List of objects throws in PS 5.1)
+    $pins = @([pscustomobject]@{ Name = 'File Explorer'; Attr = 'DesktopApplicationID="Microsoft.Windows.Explorer"' })
 
-    Start-Sleep -Seconds 2
-    if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
-    Start-Sleep -Seconds 3
+    # Firefox's installer puts Firefox.lnk in the all-users Start menu (per-user installs: the user's)
+    $ff = $null
+    foreach ($root in @(@{ Dir = $CommonPrograms; Var = '%ALLUSERSPROFILE%\Microsoft\Windows\Start Menu\Programs' },
+                        @{ Dir = $UserPrograms;   Var = '%APPDATA%\Microsoft\Windows\Start Menu\Programs' })) {
+        if ($ff -or -not [IO.Directory]::Exists($root.Dir)) { continue }
+        $hit = Get-ChildItem -LiteralPath $root.Dir -Filter '*Firefox*.lnk' -File -ErrorAction SilentlyContinue |
+               Where-Object { $_.Name -notmatch '(?i)private' } | Sort-Object { $_.Name -ne 'Firefox.lnk' }, Name | Select-Object -First 1
+        if ($hit) { $ff = $root.Var + '\' + $hit.Name }
+    }
+    if ($ff) { $pins += [pscustomobject]@{ Name = 'Firefox'; Attr = "DesktopApplicationLinkPath=`"$ff`"" } }
+    else     { Write-Warning '  Firefox shortcut not found in the Start menu, so Firefox is not pinned. Is Firefox installed?' }
 
-    Write-Host 'Taskbar reset.' -ForegroundColor Green
+    $pins += [pscustomobject]@{ Name = 'PowerShell'; Attr = 'DesktopApplicationID="{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"' }
+    $pins
+}
+
+# Taskbar layout XML (learn.microsoft.com/windows/configuration/taskbar/pinned-apps).
+# Replace removes Windows' and the OEM's default pins. PinGeneration="1" lets the user unpin an app
+# without the policy pinning it again (Windows 11 23H2/24H2 with the June 2025 update or later).
+function New-TaskbarLayoutXml {
+    param([object[]]$Pins)
+    $lines = foreach ($p in $Pins) { "        <taskbar:DesktopApp $($p.Attr) PinGeneration=`"1`"/>" }
+    @"
+<?xml version="1.0" encoding="utf-8"?>
+<LayoutModificationTemplate
+    xmlns="http://schemas.microsoft.com/Start/2014/LayoutModification"
+    xmlns:defaultlayout="http://schemas.microsoft.com/Start/2014/FullDefaultLayout"
+    xmlns:start="http://schemas.microsoft.com/Start/2014/StartLayout"
+    xmlns:taskbar="http://schemas.microsoft.com/Start/2014/TaskbarLayout"
+    Version="1">
+  <CustomTaskbarLayoutCollection PinListPlacement="Replace">
+    <defaultlayout:TaskbarLayout>
+      <taskbar:TaskbarPinList>
+$($lines -join "`r`n")
+      </taskbar:TaskbarPinList>
+    </defaultlayout:TaskbarLayout>
+  </CustomTaskbarLayoutCollection>
+</LayoutModificationTemplate>
+"@
+}
+
+# Clears the taskbar and pins only File Explorer, Firefox and PowerShell:
+#  - account running setup: the "Start Layout" policy (StartLayoutFile + LockedStartLayout, the
+#    values the Group Policy setting writes), applied by Windows at the next sign-in
+#  - new user profiles: LayoutModification.xml in the Default profile
+function Set-TaskbarLayout {
+    param(
+        [string]$XmlPath       = (Join-Path $env:ProgramData 'BloatBlaster\TaskbarLayout.xml'),
+        [string]$PolicyKey     = 'HKCU:\Software\Policies\Microsoft\Windows\Explorer',
+        [string]$DefaultShell  = (Join-Path (Split-Path -Parent $env:PUBLIC) 'Default\AppData\Local\Microsoft\Windows\Shell'),
+        [string]$TaskbandKey   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband',
+        [string]$PinFolder     = (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'),
+        [switch]$NoExplorerRestart
+    )
+
+    Write-Section 'Taskbar pins'
+    $pins = @(Get-TaskbarPin)
+    $xml  = New-TaskbarLayoutXml -Pins $pins
+    [void]([xml]$xml)   # throws if the XML is malformed
+
+    try {
+        $dir = Split-Path -Parent $XmlPath
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        [IO.File]::WriteAllText($XmlPath, $xml, (New-Object Text.UTF8Encoding $false))
+
+        Set-RegistryValue -Path $PolicyKey -Name 'StartLayoutFile'   -Value $XmlPath -Type 'ExpandString'
+        Set-RegistryValue -Path $PolicyKey -Name 'LockedStartLayout' -Value 1
+
+        if ([IO.Directory]::Exists($DefaultShell)) {
+            $target = Join-Path $DefaultShell 'LayoutModification.xml'
+            # Keep the OEM's original once
+            if ((Test-Path -LiteralPath $target) -and -not (Test-Path -LiteralPath "$target.bak")) { Copy-Item -LiteralPath $target -Destination "$target.bak" }
+            [IO.File]::WriteAllText($target, $xml, (New-Object Text.UTF8Encoding $false))
+            Write-Host '  New user profiles get the same pins.'
+        }
+    }
+    catch {
+        Set-Failure "Could not set the taskbar layout: $($_.Exception.Message)"
+        return
+    }
+
+    # Clear the current pins so nothing old lingers before the layout applies
+    if (-not $NoExplorerRestart) { Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $PinFolder) { Remove-Item -Path (Join-Path $PinFolder '*') -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $TaskbandKey -Recurse -ErrorAction SilentlyContinue
+    if (-not $NoExplorerRestart) {
+        Start-Sleep -Seconds 2
+        if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+        Start-Sleep -Seconds 3
+    }
+
+    Write-Host "  Taskbar pins: $(($pins | ForEach-Object { $_.Name }) -join ', ')." -ForegroundColor Green
+    Write-Host "  Windows applies them at the next sign-in. Layout file: $XmlPath"
 }
 
 function Set-CentralTimeZone {
@@ -2062,6 +2177,7 @@ try {
             if ($id -notin $OptionalSoftware.Id) { Write-Warning "Unknown optional app ID ignored: $id" }
         }
         $doTaskbar  = [bool]$ResetTaskbar
+        $doStart    = [bool]$CleanStartMenu
         $doTimeZone = [bool]$SetTimeZone
         $doOffice   = [bool]$InstallOffice
         $doSac      = [bool]$DisableSmartAppControl
@@ -2070,7 +2186,8 @@ try {
         # Ask everything up front so the rest runs unattended
         Write-Section 'Setup questions'
         $selectedOptional = @(Select-OptionalSoftware -Catalog $OptionalSoftware)
-        $doTaskbar        = Read-YesNo "`nReset the taskbar pins?"
+        $doTaskbar        = Read-YesNo "`nClear the taskbar and pin only File Explorer, Firefox and PowerShell?"
+        $doStart          = Read-YesNo "Turn off recent files and 'Show mobile device' in the Start menu?"
         $doTimeZone       = Read-YesNo 'Set the time zone to Central Standard Time?'
         $doOffice         = Read-YesNo 'Install Microsoft 365?'
 
@@ -2088,7 +2205,7 @@ try {
             if (-not $doVendorBloat) {
                 $doVendorBloat = Read-YesNo "Remove $($info.Name) bloatware with $($info.Script)?"
             }
-            if (-not $doVendorTool -and $info.ToolId -notin @($selectedOptional | ForEach-Object { $_.Id })) {
+            if (-not $doVendorTool) {
                 $doVendorTool = Read-YesNo "Install $($info.ToolName)?"
             }
             if (-not $doDrivers -and $info.Drivers) {
@@ -2144,10 +2261,8 @@ try {
     # Driver and BIOS updates need the brand tool, so install it too (winget skips it if already there)
     if ($doDrivers -or $doBios) { $doVendorTool = $true }
 
-    # Picking the tool from the optional apps list counts as installing it
-    if ($device.Key -and $device.Info.ToolId -in @($selectedOptional | ForEach-Object { $_.Id })) { $doVendorTool = $true }
-
-    # The driver tool installs with the other apps
+    # The driver tool installs with the other apps (it's offered for the detected brand only,
+    # not in the optional apps list)
     if ($doVendorTool -and $device.Info.ToolId -notin @($selectedOptional | ForEach-Object { $_.Id })) {
         $selectedOptional += @{ Name = $device.Info.ToolName; Id = $device.Info.ToolId }
     }
@@ -2156,7 +2271,8 @@ try {
     }
 
     Write-Host "`nOptional apps:  $(if ($selectedOptional.Count) { ($selectedOptional | ForEach-Object { $_.Name }) -join ', ' } else { 'None' })"
-    Write-Host "Reset taskbar:  $doTaskbar"
+    Write-Host "Taskbar pins:   $(if ($doTaskbar) { 'File Explorer, Firefox, PowerShell' } else { 'Not changed' })"
+    Write-Host "Start cleanup:  $doStart"
     Write-Host "Set time zone:  $doTimeZone"
     Write-Host "Install M365:   $doOffice"
     Write-Host "Disable SAC:    $doSac"
@@ -2195,7 +2311,8 @@ try {
     if ('Startup'       -notin $SkipStep) { Disable-StartupApp }
     if ($doWin11Debloat) { Invoke-Win11Debloat -Folder $VendorScriptsFolder -Options $debloatOptions }
 
-    if ($doTaskbar)  { Reset-TaskbarPin }    else { Write-Host "`nTaskbar not reset." }
+    if ($doStart)    { Set-StartMenuCleanup } else { Write-Host "`nStart menu not changed." }
+    if ($doTaskbar)  { Set-TaskbarLayout }    else { Write-Host "`nTaskbar not changed." }
     if ($doTimeZone) { Set-CentralTimeZone } else { Write-Host "`nTime zone not changed." }
 
     if ('DiskCleanup'  -notin $SkipStep) { Invoke-DiskCleanup }

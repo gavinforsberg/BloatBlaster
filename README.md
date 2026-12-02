@@ -18,7 +18,11 @@ Automated process to prep computers for customer delivery.
 - Power plan: high performance, no sleep on AC, lid/button actions, Fast Startup off
 - Disables Teams, Edge, OneDrive, Webex and Copilot at startup
 - Optionally runs the bundled Win11Debloat for AI, telemetry, ads and UI tweaks
-- Optionally resets taskbar pins and sets the time zone to Central
+- Optionally clears the taskbar and pins only File Explorer, Firefox and PowerShell (see below)
+- Optionally turns off recent files and "Show mobile device in Start" in the Start menu
+  (Settings > Personalization > Start; `Start_TrackDocs` and the Phone Link companion setting)
+  for the account running setup
+- Optionally sets the time zone to Central
 - Disk Cleanup: empties Windows and user temp folders, error reports, the Delivery Optimization
   cache and the Recycle Bin, then runs DISM component cleanup (up to 20 minutes). Never touches
   Downloads or other user files. (It no longer uses `cleanmgr /sagerun`, which can sit at 100%
@@ -78,11 +82,31 @@ To skip the questions entirely, pass the answers as parameters:
 .\BloatBlaster.ps1 -Unattended -OptionalAppIds 7zip.7zip, Zoom.Zoom -SetTimeZone -SkipStep DiskCleanup
 ```
 
-Unattended parameters: `-OptionalAppIds`, `-ResetTaskbar`, `-SetTimeZone`, `-InstallOffice`,
+Unattended parameters: `-OptionalAppIds`, `-ResetTaskbar`, `-CleanStartMenu`, `-SetTimeZone`, `-InstallOffice`,
 `-DisableSmartAppControl`, `-RunWin11Debloat`, `-Win11DebloatOptions`, `-RemoveMcAfee`, `-McAfeeCloseBrowsers`, `-RemoveVendorBloat`, `-InstallVendorTool`, `-InstallDriverUpdates`, `-InstallBiosUpdate`, `-Vendor` (Auto, Dell, HP,
 Lenovo; Auto detects the brand), and `-SkipStep` (WinGet, WindowsUpdate, Bloatware, Apps, Power, Startup,
 DiskCleanup, RestorePoint, Agents). Paths: `-LogFolder`, `-AgentsFolder`, `-OfficeFolder`,
 `-OfficeConfigFile`, `-VendorScriptsFolder`.
+
+## Taskbar pins
+
+`-ResetTaskbar` (GUI: **Set taskbar pins**) clears the taskbar and pins File Explorer, Firefox and
+Windows PowerShell, in that order, using a taskbar layout XML
+([Microsoft's format](https://learn.microsoft.com/windows/configuration/taskbar/pinned-apps)):
+
+- The XML is written to `C:\ProgramData\BloatBlaster\TaskbarLayout.xml` with
+  `PinListPlacement="Replace"`, so Windows' and the OEM's default pins are removed.
+- For the account running setup it's applied through the "Start Layout" policy values
+  (`HKCU\Software\Policies\Microsoft\Windows\Explorer`: `StartLayoutFile`, `LockedStartLayout`).
+  Windows applies the layout at the next sign-in, so the taskbar is empty until the restart at
+  the end of setup.
+- New user profiles get it from `C:\Users\Default\AppData\Local\Microsoft\Windows\Shell\LayoutModification.xml`
+  (an existing OEM file is kept as `LayoutModification.xml.bak`).
+- File Explorer and Windows PowerShell are pinned by their app IDs (PowerShell's shortcut name
+  differs between Windows builds); Firefox by its Start menu shortcut. Firefox installs in the
+  Apps step; if its shortcut isn't found, it's left off with a warning.
+- Each pin has `PinGeneration="1"`, so users can unpin an app and it stays unpinned (Windows 11
+  23H2/24H2 with the June 2025 update or later). Users can add their own pins.
 
 ## Manufacturer cleanup
 
@@ -92,7 +116,8 @@ process, and logs to `C:\Installs\BloatBlaster_Logs\<Brand>_Bloatware_Removal.lo
 the other apps, after the cleanup. On Dell, `-KeepDellCommandUpdate` is passed to the cleanup
 script whenever Dell Command Update is being installed, so the cleanup doesn't remove it.
 
-Brands, scripts and tools are listed in `$VendorCatalog` in `BloatBlaster.ps1`.
+Brands, scripts and tools are listed in `$VendorCatalog` in `BloatBlaster.ps1`. The driver tools
+are offered only for the detected brand (`-InstallVendorTool`), not in the optional apps list.
 
 ### Driver, firmware and BIOS updates
 

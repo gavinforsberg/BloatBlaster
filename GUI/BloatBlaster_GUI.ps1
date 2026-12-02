@@ -260,6 +260,7 @@ function Read-BloatBlasterScript {
         Path             = $Path
         SupportsGui      = $params.ContainsKey('Unattended') -and $params.ContainsKey('SkipStep')
         SupportsSac      = $params.ContainsKey('DisableSmartAppControl')
+        SupportsStart    = $params.ContainsKey('CleanStartMenu')
         SupportsVendor   = $params.ContainsKey('RemoveVendorBloat') -and $params.ContainsKey('InstallVendorTool') -and $vendorCatalog
         SupportsDrivers  = $params.ContainsKey('InstallDriverUpdates')
         SupportsBios     = $params.ContainsKey('InstallBiosUpdate')
@@ -305,7 +306,8 @@ $StepDefs = @(
     @{ Key = 'Power';         Name = 'Power';           Section = 'Power settings';                Box = 'StepPower' }
     @{ Key = 'Startup';       Name = 'Startup apps';    Section = 'Disabling startup apps*';      Box = 'StepStartup' }
     @{ Key = 'Win11Debloat';  Name = 'Win11Debloat';    Section = 'Win11Debloat';                  Box = 'OptWin11Debloat' }
-    @{ Key = 'Taskbar';       Name = 'Taskbar';         Section = 'Resetting taskbar pins';        Box = 'OptTaskbar' }
+    @{ Key = 'StartMenu';     Name = 'Start menu';      Section = 'Start menu';                    Box = 'OptStartMenu' }
+    @{ Key = 'Taskbar';       Name = 'Taskbar';         Section = 'Taskbar pins';                  Box = 'OptTaskbar' }
     @{ Key = 'TimeZone';      Name = 'Time zone';       Section = 'Time zone';                     Box = 'OptTimeZone' }
     @{ Key = 'DiskCleanup';   Name = 'Disk Cleanup';    Section = 'Disk Cleanup';                  Box = 'StepDiskCleanup' }
     @{ Key = 'RestorePoint';  Name = 'Restore point';   Section = 'System Restore point';          Box = 'StepRestorePoint' }
@@ -524,9 +526,13 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                 </CheckBox>
 
                 <TextBlock Style="{StaticResource Section}" Text="OPTIONAL (THE SCRIPT USED TO ASK THESE)"/>
+                <CheckBox x:Name="OptStartMenu" Style="{StaticResource StepBox}">
+                  <StackPanel Margin="4,0,0,0"><TextBlock Text="Clean up the Start menu" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="StartMenuHint" Style="{StaticResource Hint}" Text="Turns off recent files and 'Show mobile device in Start' for the account running setup."/></StackPanel>
+                </CheckBox>
                 <CheckBox x:Name="OptTaskbar" Style="{StaticResource StepBox}">
-                  <StackPanel Margin="4,0,0,0"><TextBlock Text="Reset taskbar pins" FontWeight="SemiBold"/>
-                    <TextBlock Style="{StaticResource Hint}" Text="Restarts Explorer for the account running setup."/></StackPanel>
+                  <StackPanel Margin="4,0,0,0"><TextBlock Text="Set taskbar pins" FontWeight="SemiBold"/>
+                    <TextBlock Style="{StaticResource Hint}" Text="Clears the taskbar and pins only File Explorer, Firefox and PowerShell. Applies at the next sign-in; new user profiles get it too."/></StackPanel>
                 </CheckBox>
                 <CheckBox x:Name="OptTimeZone" Style="{StaticResource StepBox}">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Set time zone to Central" FontWeight="SemiBold"/>
@@ -1091,6 +1097,10 @@ function Import-ScriptInfo {
     $ui.UpdateCycles.SelectedItem = if ($info.MaxUpdateCycles) { [int]$info.MaxUpdateCycles } else { 5 }
 
     $ui.ScriptStatus.Text = "$([char]0x2714) $($info.Optional.Count) optional apps, $($info.Required.Count) required, $($info.Bloatware.Count) bloatware entries."
+    if (-not $info.SupportsStart) {
+        $ui.OptStartMenu.IsChecked = $false; $ui.OptStartMenu.IsEnabled = $false
+        $ui.StartMenuHint.Text = 'This version of the script has no Start menu option.'
+    }
     $ui.ScriptStatus.Foreground = '#047857'
 
     if (-not $info.SupportsGui) {
@@ -1280,7 +1290,7 @@ function Start-Setup {
            "Optional apps: $(if ($optNames) { $optNames -join ', ' } else { 'none' })`n" +
            "Bloatware to remove: $($bloat.Count) app(s)`n`n"
     if ((Get-StepEnabled 'Office') -and $ui.OfficeStatus.Text -like "$([char]0x26A0)*") { $msg += "Note: Microsoft 365 files are missing, so that step will fail.`n" }
-    if ((Get-StepEnabled 'Taskbar')) { $msg += "Note: Explorer will restart to reset the taskbar.`n" }
+    if ((Get-StepEnabled 'Taskbar')) { $msg += "Note: the taskbar is cleared (Explorer restarts) and set to File Explorer, Firefox and PowerShell at the next sign-in.`n" }
     $w11Ids = @($w11Items | Where-Object IsChecked | ForEach-Object Id)
     if (Get-StepEnabled 'Win11Debloat') {
         $msg += if ($w11Ids.Count) { "Win11Debloat $($state.W11Version): $($w11Ids.Count) tweak(s). Explorer restarts during this step.`n" }
@@ -1316,6 +1326,7 @@ function Start-Setup {
     if ($ui.OfficeBox.Text.Trim())    { $parts += '-OfficeFolder '     + (ConvertTo-PSLiteral $ui.OfficeBox.Text.Trim()) }
     if ($ui.OfficeXmlBox.Text.Trim()) { $parts += '-OfficeConfigFile ' + (ConvertTo-PSLiteral $ui.OfficeXmlBox.Text.Trim()) }
     if (Get-StepEnabled 'Taskbar')    { $parts += '-ResetTaskbar' }
+    if ((Get-StepEnabled 'StartMenu') -and $info.SupportsStart) { $parts += '-CleanStartMenu' }
     if (Get-StepEnabled 'TimeZone')   { $parts += '-SetTimeZone' }
     if (Get-StepEnabled 'Office')     { $parts += '-InstallOffice' }
     if (Get-StepEnabled 'SmartAppControl') { $parts += '-DisableSmartAppControl' }
