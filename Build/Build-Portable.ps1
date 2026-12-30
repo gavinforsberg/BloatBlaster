@@ -23,6 +23,9 @@ Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $files = foreach ($name in 'BloatBlaster.ps1','README.md') {
     Get-Item -LiteralPath (Join-Path $root $name)
 }
+$files += foreach ($name in 'quickstart.md','technician-guide.md','building.md','preview.png','driver-center.png') {
+    Get-Item -LiteralPath (Join-Path $root "docs\$name")
+}
 $files += Get-ChildItem -LiteralPath (Join-Path $root 'GUI') -File |
     Where-Object { $_.Extension -in '.ps1','.cmd','.ico','.xaml','.png' }
 foreach ($area in 'Lib','Vendors') {

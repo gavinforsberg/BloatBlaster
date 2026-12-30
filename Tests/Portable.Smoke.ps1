@@ -47,6 +47,7 @@ try {
         'Vendors\Win11Debloat\Assets\Start\start2.bin','Vendors\Win11Debloat\Assets\Images\menu.png',
         'Vendors\Win11Debloat\Scripts\Get.ps1','Vendors\Win11Debloat\Schemas\MainWindow.xaml',
         'Vendors\Win11Debloat\Config\Features.json','Vendors\Win11Debloat\Regfiles\Disable_Copilot.reg')
+    $required += 'docs\quickstart.md','docs\technician-guide.md','docs\building.md','docs\preview.png','docs\driver-center.png'
     foreach ($area in 'GUI','Lib','Vendors') {
         $required += Get-ChildItem -LiteralPath (Join-Path $root $area) -File |
             Where-Object { $_.Extension -in '.ps1','.xaml' } |
