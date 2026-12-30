@@ -124,14 +124,7 @@ function Invoke-BBStepAction {
         }
         'Power' { Set-PowerSetting }
         'Startup' { Disable-StartupApp }
-        'Win11Debloat' {
-            $tweaks = @($cfg.debloatOptions)
-            # Older checkpoints may predate the keep choice taking precedence.
-            if ('Bloatware' -in $cfg.SkipStep -or 'Microsoft.Copilot' -notin $cfg.AppsToRemove) {
-                $tweaks = @($tweaks | Where-Object { $_ -ne 'DisableCopilot' })
-            }
-            if ($tweaks.Count) { Invoke-Win11Debloat -Folder $cfg.VendorScriptsFolder -Options $tweaks }
-        }
+        'Tweaks' { Invoke-BBTweaks $Run }
         'StartMenu' { Set-StartMenuCleanup }
         'Privacy' { Set-PrivacySetting }
         'Taskbar' { Set-TaskbarLayout }

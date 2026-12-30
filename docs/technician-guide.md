@@ -43,8 +43,8 @@ buttons to finish an existing job. Previous reports remain in the reports folder
   The Apps step also upgrades eligible WinGet packages outside this list.
 - **Bloatware** puts detected packages first. Review scope, reason, risk and estimated size.
   The size estimate depends on readable package files and can differ from disk space recovered.
-  Keeping Microsoft.Copilot or skipping Bloatware excludes Win11Debloat's DisableCopilot tweak.
-  The separate Startup step can still change Copilot policies.
+  Keeping Microsoft.Copilot or skipping Bloatware excludes the Windows Copilot policy.
+  Startup no longer changes Copilot. Bing Search is initially marked Keep.
 - **Security** shows Defender, firewall, activation, TPM, Secure Boot and encryption readings.
   **Copy diagnostics** includes device identifiers and recent warnings and errors. Inspect
   clipboard contents before sharing them.
@@ -127,7 +127,7 @@ setup options. Each uses the latest saved run.
 | Skip default steps | `-SkipStep` accepts `RestorePoint`, `WinGet`, `WindowsUpdate`, `Bloatware`, `Apps`, `Power`, `Startup`, `DiskCleanup` and `Agents`. |
 | Windows Update | `-MaxUpdateCycles` accepts 1 to 10, with a default of 5. |
 | Manufacturer | `-Vendor` accepts `Auto`, `Dell`, `HP` or `Lenovo`. Use `-RemoveVendorBloat`, `-InstallVendorTool`, `-InstallDriverUpdates` or `-InstallBiosUpdate` as needed. |
-| Optional cleanup | `-RemoveMcAfee`, `-McAfeeCloseBrowsers`, `-RunWin11Debloat`, `-Win11DebloatOptions` |
+| Optional cleanup | `-RemoveMcAfee`, `-McAfeeCloseBrowsers`, `-WindowsTweaks` |
 | Windows settings | `-ResetTaskbar`, `-CleanStartMenu`, `-SetPrivacy`, `-SetTimeZone` (Central), `-DisableSmartAppControl` |
 | Office and paths | `-InstallOffice`, `-OfficeFolder`, `-OfficeConfigFile`, `-AgentsFolder`, `-VendorScriptsFolder`, `-LogFolder` |
 
@@ -152,7 +152,7 @@ runner starts, such as when a parameter fails validation.
 The default log folder is `C:\Installs\BloatBlaster_Logs`. Override it with `-LogFolder`.
 
 - Each setup invocation writes a timestamped transcript. The folder also holds applicable
-  manufacturer, McAfee, Win11Debloat, driver and MSI logs. Some tool logs reuse filenames.
+  manufacturer, McAfee, driver and MSI logs. Some tool logs reuse filenames.
 - At the end of a pass, `Reports\BloatBlaster_<RunId>.html` and the matching `.json` contain
   the device inventory, technician, step results, timestamps, warnings and log path. Resume
   and retry update the same run's reports. A preview or early failure may have no report.
@@ -180,7 +180,7 @@ The default log folder is `C:\Installs\BloatBlaster_Logs`. Override it with `-Lo
   outside the selection.
 - **Power and startup** request high performance where available, change AC sleep and display
   timeouts, lid and button actions, and disable Fast Startup. Startup rules cover Teams, Edge,
-  OneDrive, Webex and Copilot, including machine-wide entries and selected policies.
+  OneDrive and Webex, including machine-wide entries and selected policies.
 - **Disk Cleanup** clears temporary folders, error reports, the Delivery Optimization cache and
   the Recycle Bin. DISM component cleanup can continue in the background after the 20-minute
   wait. Verify completion before restarting.
@@ -286,17 +286,56 @@ The script stages and verifies `User\Registry.pol` and `gpt.ini` under
 `.bb-<id>.bak` backups when replaced. It attempts rollback after a publish error and reports
 conflicts. These backups cover the policy file pair only.
 
-## Win11Debloat
+## Individual Windows settings
 
-`-RunWin11Debloat` runs the bundled [Win11Debloat](https://github.com/Raphire/Win11Debloat)
-release 2026.07.11 after the startup step. Review the checklist first. Its defaults include
-**`ClearStartAllUsers`, which removes all Start pins for existing and new accounts**. Clear
-that option to preserve pins. Other defaults cover AI features, telemetry, suggestions,
-widgets and ads. The bundled script receives `-NoRestartExplorer`. Sign out and back in to
-apply shell changes.
+Open **Windows tweaks** and review the current state and scope under each
+option. Automatic encryption is under **Security**. All individual settings
+start unchecked. Select **Scan & Preview** to see old and requested values.
+Bloatware is the only catalog for Store app removals. Keeping an app does not
+uninstall it when you change a search or taskbar preference.
 
-`-Win11DebloatOptions` accepts IDs from `$Win11DebloatCatalog`. Omitting it selects entries
-marked `Default = $true`. Passing `@()` selects none. Setup rejects IDs outside the catalog
-and warns when a catalog option is missing from the bundled version. Review catalog IDs
-and rerun tests when updating the bundle. See `Win11Debloat.log` in the log folder and
-the bundle's own backup and settings files.
+From Windows PowerShell 5.1, list the options and preview just two of them.
+
+```powershell
+. .\Lib\Tweaks.ps1
+Get-BBTweakCatalog | Format-Table Group, Id, Name -AutoSize
+$skip = 'WinGet','WindowsUpdate','Bloatware','Apps','Power','Startup','DiskCleanup','RestorePoint','Agents'
+.\BloatBlaster.ps1 -PlanOnly -Unattended -SkipStep $skip -WindowsTweaks ShowKnownFileExt,TaskbarAlignLeft
+```
+
+Use explicit IDs with `-WindowsTweaks`. The old `-RunWin11Debloat` and
+`-Win11DebloatOptions` switches have been retired. Unknown options fail
+before setup. Finish pending work with the original version before upgrading.
+
+### Scope and recovery
+
+- A machine setting affects the PC. Current account means the identity
+  running BloatBlaster. The separate all-account Start and privacy policy
+  steps take precedence over duplicate individual settings.
+- The report distinguishes verified writes, unchanged settings, skips and
+  failures. Verification checks the stored value. Windows build, edition,
+  enterprise policy and installed app versions determine actual behavior.
+  Sign out and back in for shell changes.
+- The optional Store search change restricts read access to the current
+  account's existing Store cache. Close the Store first. This may disrupt
+  Store search. Undo removes the specific read restriction. Existing
+  restrictions and unsupported caches are left alone.
+- Clearing Start pins requires Windows 11 24H2 with KB5062660 or later.
+  Windows applies an empty layout at sign-in. Undo restores the previous
+  policy but cannot reconstruct personal pins. Preventing automatic device
+  encryption can leave future data unprotected and does not decrypt a disk.
+- Before writing, BloatBlaster saves original types, values and absent
+  entries in the account's protected setup state. The latest run that
+  changes individual settings replaces this backup. Retrying the same run
+  keeps the original values. Use **Undo latest tweaks** or run the following
+  standalone commands under the same elevated account.
+
+```powershell
+.\BloatBlaster.ps1 -UndoTweaks -PlanOnly
+.\BloatBlaster.ps1 -UndoTweaks
+```
+
+Undo skips values subsequently changed by someone else. It does not cover
+the four separate Windows preferences, Smart App Control, apps, personal
+pins, firmware or other setup steps. See [privacy](../PRIVACY.md) for storage
+details and [security](../SECURITY.md) for operating precautions.

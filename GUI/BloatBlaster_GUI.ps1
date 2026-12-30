@@ -61,6 +61,8 @@ if ((-not $isAdmin -and -not $NoElevate) -or -not $isSta) {
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 $packageRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $packageRoot 'Lib\RunState.ps1')
+. (Join-Path $packageRoot 'Lib\Tweaks.ps1')
+. (Join-Path $PSScriptRoot 'Tweaks.ps1')
 $launcherPath = Join-Path $PSScriptRoot 'Run-Setup.ps1'
 
 #region ---------- Helper types ----------
@@ -269,8 +271,7 @@ function Read-BloatBlasterScript {
         SupportsBios     = $params.ContainsKey('InstallBiosUpdate') -and $params.ContainsKey('UpdateScope')
         VendorCatalog    = $vendorCatalog
         SupportsMcAfee   = $params.ContainsKey('RemoveMcAfee') -and $params.ContainsKey('McAfeeCloseBrowsers')
-        SupportsW11      = $params.ContainsKey('RunWin11Debloat') -and $params.ContainsKey('Win11DebloatOptions')
-        W11Catalog       = @(& $getHashtables 'Win11DebloatCatalog')
+        SupportsTweaks   = $params.ContainsKey('WindowsTweaks')
         Required         = @(& $getHashtables 'RequiredApps')
         Optional         = @(& $getHashtables 'OptionalSoftware')
         Bloatware        = $bloat
@@ -298,7 +299,7 @@ $StepDefs = @(
     @{ Key = 'Drivers';       Name = 'Drivers & firmware'; Section = 'Driver and firmware updates*'; Box = 'OptVendorDrivers' }
     @{ Key = 'Power';         Name = 'Power';           Section = 'Power settings';                Box = 'StepPower' }
     @{ Key = 'Startup';       Name = 'Startup apps';    Section = 'Disabling startup apps*';      Box = 'StepStartup' }
-    @{ Key = 'Win11Debloat';  Name = 'Win11Debloat';    Section = 'Win11Debloat';                  Box = 'OptWin11Debloat' }
+    @{ Key = 'Tweaks';        Name = 'Windows tweaks'; Section = 'Windows tweaks' }
     @{ Key = 'StartMenu';     Name = 'Start menu';      Section = 'Start menu';                    Box = 'OptStartMenu' }
     @{ Key = 'Privacy';       Name = 'Privacy';         Section = 'Privacy settings';              Box = 'OptPrivacy' }
     @{ Key = 'Taskbar';       Name = 'Taskbar';         Section = 'Taskbar pins';                  Box = 'OptTaskbar' }
@@ -332,10 +333,9 @@ $xaml.SelectNodes('//*[@*[local-name()="Name"]]') | ForEach-Object {
 
 $optItems   = New-Object 'System.Collections.ObjectModel.ObservableCollection[BloatBlasterGui.CheckItem]'
 $bloatItems = New-Object 'System.Collections.ObjectModel.ObservableCollection[BloatBlasterGui.CheckItem]'
-$w11Items   = New-Object 'System.Collections.ObjectModel.ObservableCollection[BloatBlasterGui.CheckItem]'
+$script:tweakBoxes = [ordered]@{}
 $stepItems  = New-Object 'System.Collections.ObjectModel.ObservableCollection[BloatBlasterGui.StepItem]'
 $logItems   = New-Object 'System.Collections.ObjectModel.ObservableCollection[BloatBlasterGui.LogLine]'
-$ui.W11List.ItemsSource   = $w11Items
 $ui.Console.ItemsSource   = $logItems
 foreach ($n in 1..10) { [void]$ui.UpdateCycles.Items.Add([int]$n) }
 
@@ -498,7 +498,7 @@ function Show-Banner {
 function Get-StepEnabled {
     param([string]$Key)
     if ($Key -eq 'Agents' -and (-not $ui.AgentsBox.Text.Trim() -or -not $state.HasAgentFiles)) { return $false }
-    if ($Key -eq 'Win11Debloat' -and -not ($w11Items | Where-Object IsChecked)) { return $false }
+    if ($Key -eq 'Tweaks') { return (@(Get-BBCheckedTweaks).Count -gt 0) }
     if ($Key -eq 'Drivers') { return ($ui.OptVendorDrivers.IsChecked -or $ui.OptVendorFirmware.IsChecked) }
     $def = $StepDefs | Where-Object { $_.Key -eq $Key }
     [bool]$ui[$def.Box].IsChecked
@@ -507,12 +507,7 @@ function Get-StepEnabled {
 function Update-Summary {
     $optSel   = @($optItems   | Where-Object IsChecked).Count
     $bloatSel = @($bloatItems | Where-Object IsChecked).Count
-    $w11Sel = @($w11Items | Where-Object IsChecked).Count
-    $ui.W11Count.Text  = "$w11Sel of $($w11Items.Count) tweaks selected"
-    if ($state.W11Version) {
-        $ui.W11Hint.Text = "Bundled version $($state.W11Version). $w11Sel tweak(s) selected" +
-            $(if ($ui.OptWin11Debloat.IsChecked -and $w11Sel -eq 0) { ', so it will be skipped.' } else { '.' })
-    }
+    $ui.TweakCount.Text = "$(@(Get-BBCheckedTweaks).Count) selected"
 
     $steps = @($StepDefs | Where-Object { Get-StepEnabled $_.Key })
     $ui.FooterText.Text = if ($state.Lookups.Drivers) { 'Checking Windows Update...' }
@@ -665,27 +660,6 @@ function Update-McAfeeOption {
     if (-not $box.IsChecked) { $ui.OptMcAfeeClose.IsChecked = $false }
 }
 
-# Enables the Win11Debloat option when the script supports it and Vendors\Win11Debloat is present
-function Update-W11Option {
-    $box = $ui.OptWin11Debloat
-    $state.W11Version = $null
-    $w11Path = if ($state.Script) { Join-Path (Split-Path -Parent $state.Script.Path) 'Vendors\Win11Debloat\Win11Debloat.ps1' } else { $null }
-
-    if (-not ($state.Script -and $state.Script.SupportsW11 -and $state.Script.W11Catalog.Count)) {
-        $box.IsChecked = $false; $box.IsEnabled = $false
-        $ui.W11Hint.Text = "This version of the script doesn't support it."
-    }
-    elseif (-not (Test-Path -LiteralPath $w11Path -PathType Leaf)) {
-        $box.IsChecked = $false; $box.IsEnabled = $false
-        $ui.W11Hint.Text = 'Vendors\Win11Debloat\Win11Debloat.ps1 not found next to the script.'
-    }
-    else {
-        $box.IsEnabled = $true
-        $text = Get-Content -LiteralPath $w11Path -Raw
-        $state.W11Version = if ($text -match '\$script:Version\s*=\s*"([^"]+)"') { $Matches[1] } else { 'unknown' }
-    }
-}
-
 # Rebuilds the step chips as "pending" from the current checkboxes (not during or right after a run)
 function Reset-StepChips {
     if ($state.Running) { return }
@@ -702,14 +676,7 @@ function Reset-StepChips {
 
 # Called when the step selection changes
 function Update-StepSelection {
-    if (!$ui.StepBloatware.IsChecked -or !($bloatItems | Where-Object { $_.Name -eq 'Microsoft.Copilot' -and $_.IsChecked })) {
-        foreach ($item in $w11Items) {
-            if ($item.Id -eq 'DisableCopilot' -and $item.IsChecked) {
-                $item.IsChecked = $false
-                $ui.FooterText.ToolTip = 'Copilot is kept. Its Win11Debloat removal tweak has been cleared.'
-            }
-        }
-    }
+    Update-BBTweakConflicts
     Reset-StepChips
     Update-Summary
 }
@@ -748,7 +715,7 @@ function Update-PathStatus {
 function Import-ScriptInfo {
     param([string]$Path)
 
-    $optItems.Clear(); $bloatItems.Clear(); $w11Items.Clear()
+    $optItems.Clear(); $bloatItems.Clear(); $tweakBoxes.Clear()
     $state.Script = $null
     $ui.ScriptBox.Text = $Path
 
@@ -772,9 +739,8 @@ function Import-ScriptInfo {
     foreach ($b in $info.Bloatware) {
         $bloatItems.Add((New-Object BloatBlasterGui.CheckItem -Property @{ Name = $b; Id = $b; IsChecked = $true }))
     }
-    $w11Items.Clear()
-    foreach ($t in $info.W11Catalog) {
-        $w11Items.Add((New-Object BloatBlasterGui.CheckItem -Property @{ Name = $t.Name; Id = $t.Id; IsChecked = [bool]$t.Default }))
+    if ($info.SupportsTweaks -and 'Microsoft.BingSearch' -notin $info.Bloatware) {
+        $bloatItems.Add((New-Object BloatBlasterGui.CheckItem -Property @{ Name='Microsoft.BingSearch'; Id='Microsoft.BingSearch'; IsChecked=$false }))
     }
 
     if ($info.LogFolder)        { $ui.LogBox.Text       = $info.LogFolder }
@@ -783,7 +749,7 @@ function Import-ScriptInfo {
     $ui.AgentsBox.Text = Find-AgentsFolder -ScriptPath $Path
     $ui.UpdateCycles.SelectedItem = if ($info.MaxUpdateCycles) { [int]$info.MaxUpdateCycles } else { 5 }
 
-    $ui.ScriptStatus.Text = "$([char]0x2714) $($info.Optional.Count) optional apps, $($info.Required.Count) required, $($info.Bloatware.Count) bloatware entries."
+    $ui.ScriptStatus.Text = "$([char]0x2714) $($info.Optional.Count) optional apps, $($info.Required.Count) required, $($bloatItems.Count) bloatware entries."
     if (-not $info.SupportsStart) {
         $ui.OptStartMenu.IsChecked = $false; $ui.OptStartMenu.IsEnabled = $false
         $ui.StartMenuHint.Text = 'This version of the script has no Start menu option.'
@@ -806,7 +772,7 @@ function Import-ScriptInfo {
     Update-SacOption
     Update-VendorOption
     Update-McAfeeOption
-    Update-W11Option
+    Initialize-BBTweakControls
     Update-PathStatus
     Update-StepSelection
     if (!$env:BLOATBLASTER_GUI_NOSHOW) { Start-BBCatalogScan }
@@ -997,6 +963,8 @@ function Complete-Run {
             }
         }
         if (-not $state.CloseWhenDone) {
+            Initialize-BBTweakControls
+            Update-BBTweakConflicts
             Update-DeviceInfo
             if (!$env:BLOATBLASTER_GUI_NOSHOW) { Start-BBCatalogScan }
             if ($state.Page -eq 'Reports') { Update-BBHistory }
@@ -1045,10 +1013,13 @@ function Confirm-NewSetup {
            "Bloatware to remove: $($bloat.Count) app(s)`n`n"
     if ((Get-StepEnabled 'Office') -and $ui.OfficeStatus.Text -like "$([char]0x26A0)*") { $msg += "Note: Microsoft 365 files are missing, so that step will fail.`n" }
     if ((Get-StepEnabled 'Taskbar')) { $msg += "Windows will apply the taskbar policy at the next sign-in. Explorer stays open.`n" }
-    $w11Ids = @($w11Items | Where-Object IsChecked | ForEach-Object Id)
-    if (Get-StepEnabled 'Win11Debloat') {
-        $msg += if ($w11Ids.Count) { "Win11Debloat will apply $($w11Ids.Count) tweak(s). Sign in again to see shell changes.`n" }
-                else { "Win11Debloat: no tweaks selected, so it will be skipped.`n" }
+    $ids = @(Get-BBCheckedTweaks)
+    if ($ids.Count) {
+        $msg += "$($ids.Count) Windows tweaks. Sign in again for shell changes.`n"
+        foreach ($key in $ids) {
+            $t = $tweakBoxes[$key].Tag.Definition
+            if ($t.Warning) { $msg += "$($t.Name) - $($t.Warning)`n" }
+        }
     }
     if (Get-StepEnabled 'McAfee') {
         $msg += 'McAfee: remove apps and browser extensions' + $(if ($ui.OptMcAfeeClose.IsChecked) { ' (closes Chrome, Edge and Firefox; unsaved browser work is lost)' } else { '' }) + ".`n"
@@ -1105,7 +1076,7 @@ function New-SetupOptions {
     $switches = @{
         Taskbar = 'ResetTaskbar'; StartMenu = 'CleanStartMenu'; Privacy = 'SetPrivacy'
         TimeZone = 'SetTimeZone'; Office = 'InstallOffice'; SmartAppControl = 'DisableSmartAppControl'
-        Win11Debloat = 'RunWin11Debloat'; McAfee = 'RemoveMcAfee'; VendorBloat = 'RemoveVendorBloat'
+        McAfee = 'RemoveMcAfee'; VendorBloat = 'RemoveVendorBloat'
         Drivers = 'InstallDriverUpdates'; Bios = 'InstallBiosUpdate'
     }
     foreach ($key in $switches.Keys) {
@@ -1115,7 +1086,7 @@ function New-SetupOptions {
         $options.UpdateScope = if (!$ui.OptVendorFirmware.IsChecked) { 'Drivers' }
             elseif (!$ui.OptVendorDrivers.IsChecked) { 'Firmware' } else { 'DriversAndFirmware' }
     }
-    if ($options.RunWin11Debloat) { $options.Win11DebloatOptions = @($w11Items | Where-Object IsChecked | ForEach-Object Id) }
+    if (Get-StepEnabled 'Tweaks') { $options.WindowsTweaks = @(Get-BBCheckedTweaks) }
     if ($options.RemoveMcAfee -and $ui.OptMcAfeeClose.IsChecked) { $options.McAfeeCloseBrowsers = $true }
     if ($ui.OptVendorTool.IsChecked) { $options.InstallVendorTool = $true }
     $options
@@ -1265,7 +1236,7 @@ $window.Add_Closing({
 })
 
 # Any step checkbox
-$stepBoxes = $StepDefs | ForEach-Object { $_.Box }
+$stepBoxes = $StepDefs | Where-Object { $_.Box } | ForEach-Object { $_.Box }
 foreach ($b in $stepBoxes) { $ui[$b].Add_Click({ Update-StepSelection }) }
 
 # App installs need WinGet (these run before the generic handler above, then it refreshes)
@@ -1301,23 +1272,17 @@ $ui.StepsAll.Add_Click({
 })
 $ui.StepsNone.Add_Click({
     foreach ($b in $stepBoxes) { $ui[$b].IsChecked = $false }
+    foreach ($box in $tweakBoxes.Values) { $box.IsChecked = $false }
     $ui.OptVendorTool.IsChecked = $ui.OptVendorFirmware.IsChecked = $false
     Update-McAfeeOption
     Update-StepSelection
 })
 
-# Checklist clicks bubble up from the item checkboxes
-$listClick = [System.Windows.RoutedEventHandler]{ Update-StepSelection }
-$ui.W11List.AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent, $listClick)
-$ui.W11All.Add_Click({  foreach ($i in $w11Items) { $i.IsChecked = $true };  Update-StepSelection })
-$ui.W11None.Add_Click({ foreach ($i in $w11Items) { $i.IsChecked = $false }; Update-StepSelection })
-$ui.W11Defaults.Add_Click({
-    foreach ($i in $w11Items) {
-        $def = $state.Script.W11Catalog | Where-Object { $_.Id -eq $i.Id } | Select-Object -First 1
-        $i.IsChecked = [bool]$def.Default
-    }
+$ui.TweakClear.Add_Click({
+    foreach ($box in $tweakBoxes.Values) { $box.IsChecked = $false }
     Update-StepSelection
 })
+$ui.UndoTweaks.Add_Click({ Show-BBTweakUndo })
 
 # Paths
 $ui.ScriptBrowse.Add_Click({

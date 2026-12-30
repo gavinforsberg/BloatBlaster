@@ -72,14 +72,14 @@ Assert-Check ((Get-BBScriptVersion).Length -eq 64) 'Workflow version'
     function Start-Process { throw 'Unexpected process' }
     $fake = [pscustomobject]@{
         doVendorBloat=$true; doVendorTool=$true; doDrivers=$true; doBios=$true; doMcAfee=$true
-        doWin11Debloat=$true; doSac=$true; doStart=$true; doPrivacy=$true; doOffice=$true
+        doSac=$true; doStart=$true; doPrivacy=$true; doOffice=$true
         doTaskbar=$true; doTimeZone=$true; MaxUpdateCycles=5; SkipStep=@()
-        AppsToRemove=@('Example.App'); debloatOptions=@('Example'); selectedOptional=@()
+        AppsToRemove=@('Example.App'); TweakIds=@('ShowKnownFileExt'); selectedOptional=@()
         AgentsFolder='C:\Example\Agents'; OfficeFolder='C:\Example'; OfficeConfigFile='example.xml'
         VendorScriptsFolder=(Join-Path $script:SetupRoot 'Vendors')
     }
     $RequiredApps = @(@{ Name='Example'; Id='Example.Win32' })
-    $Win11DebloatCatalog = @(@{ Id='Example'; Name='Example tweak' })
+    . (Join-Path $script:SetupRoot 'Lib\Tweaks.ps1')
     $mockDevice = @{Info=@{Script='Remove-Dell-Bloatware.ps1'; KeepToolSwitch='KeepDellCommandUpdate'; ToolName='Dell Command Update'}}
     $all = @(Get-BBSelectedSteps $fake)
     $items = @(Get-BBPlan $all $fake $mockDevice)

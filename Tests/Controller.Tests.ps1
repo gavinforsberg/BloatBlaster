@@ -22,7 +22,7 @@ $script:MockBoot = if (Test-Path (Join-Path $PSScriptRoot 'restarted')) { 'after
 $MockMarker = Join-Path $PSScriptRoot 'retry'
 $RequiredApps = @(@{Name='Sample';Id='Sample.App'})
 $OptionalSoftware = @(@{Name='Demo';Id='Demo.App'})
-$Win11DebloatCatalog = @()
+. (Join-Path $script:SetupRoot 'Lib\Tweaks.ps1')
 function Write-Section {}
 function Set-Failure {param($Message) $script:ExitCode=1; $script:ActiveStep.Message=$Message }
 function Test-RunningAsConsoleUser {}

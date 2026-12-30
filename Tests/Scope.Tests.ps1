@@ -54,7 +54,6 @@ function Start-UpdateTool {
     }
     $fixture.Calls += @{ Tool=$Exe; Command=$Arguments }
 }
-function Invoke-Win11Debloat { param($Folder,$Options) $fixture.Calls += ($Options -join ',') }
 
 function Test-VendorCommand($Device, $Settings, $Key, $Expected) {
     $fixture.Calls = @()
@@ -106,18 +105,13 @@ foreach ($tool in 'HPIA','DCU','LSU') {
     $fixture.Ac = $true
 }
 
-# Simulate older saved choices in which DisableCopilot could conflict with Keep.
-$settings = @{ AppsToRemove=@(); SkipStep=@(); debloatOptions=@('DisableCopilot','DisableTelemetry') }
-$fixture.Calls = @()
-Invoke-BBStepAction Win11Debloat @{Settings=$settings} $null
-Assert-Scope (($fixture.Calls -join ',') -eq 'DisableTelemetry') 'Keep Copilot while applying unrelated tweaks'
+. (Join-Path $PSScriptRoot '..\Lib\Tweaks.ps1')
+$settings = @{ AppsToRemove=@(); SkipStep=@(); TweakIds=@('DisableCopilot','DisableTelemetry') }
+Assert-Scope ((Resolve-BBTweakSelection $settings) -eq 'DisableTelemetry') 'Keep Copilot while applying unrelated tweaks'
 $settings.AppsToRemove = @('Microsoft.Copilot')
-$settings.debloatOptions = @('DisableCopilot')
+$settings.TweakIds = @('DisableCopilot')
 $settings.SkipStep = @('Bloatware')
-$fixture.Calls = @()
-Invoke-BBStepAction Win11Debloat @{Settings=$settings} $null
-Assert-Scope (!$fixture.Calls.Count) 'Skipping removals also excludes the Copilot tweak'
+Assert-Scope (!(Resolve-BBTweakSelection $settings)) 'Skipping removals also excludes the Copilot tweak'
 $settings.SkipStep = @()
-Invoke-BBStepAction Win11Debloat @{Settings=$settings} $null
-Assert-Scope (($fixture.Calls -join ',') -eq 'DisableCopilot') 'Allow explicitly selected Copilot removal'
+Assert-Scope ((Resolve-BBTweakSelection $settings) -eq 'DisableCopilot') 'Allow explicitly selected Copilot policy'
 Write-Host "Vendor scope and Copilot checks passed: $($fixture.Checks)"

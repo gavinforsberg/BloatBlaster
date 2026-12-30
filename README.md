@@ -4,14 +4,15 @@ A Windows setup tool for technicians who prepare PCs for delivery. Preview chang
 
 [![Latest release](https://img.shields.io/github/v/release/gavinforsberg/BloatBlaster)](https://github.com/gavinforsberg/BloatBlaster/releases/latest)
 [![Desktop](https://github.com/gavinforsberg/BloatBlaster/actions/workflows/build.yml/badge.svg)](https://github.com/gavinforsberg/BloatBlaster/actions/workflows/build.yml)
+[![License](https://img.shields.io/badge/license-MIT-037c61)](LICENSE)
 [![Platform](https://img.shields.io/badge/desktop-Windows%20x64-3167ed)](docs/quickstart.md)
 
-| BloatBlaster 2.5.0 | Download | Installation |
+| BloatBlaster 3.0.0 | Download | Installation |
 | --- | --- | --- |
-| Windows x64 | [Portable app (.exe)](https://github.com/gavinforsberg/BloatBlaster/releases/download/v2.5.0/BloatBlaster-Windows-x64-Portable.exe) | Run the app as administrator and choose **Scan & Preview**. |
-| Windows PowerShell 5.1 | [Source code (.zip)](https://github.com/gavinforsberg/BloatBlaster/archive/refs/tags/v2.5.0.zip) | Extract the whole ZIP and open `GUI\BloatBlaster_GUI.cmd`. |
+| Windows x64 | [Portable app (.exe)](https://github.com/gavinforsberg/BloatBlaster/releases/download/v3.0.0/BloatBlaster-Windows-x64-Portable.exe) | Run the app as administrator and choose **Scan & Preview**. |
+| Windows PowerShell 5.1 | [Source code (.zip)](https://github.com/gavinforsberg/BloatBlaster/archive/refs/tags/v3.0.0.zip) | Extract the whole ZIP and open `GUI\BloatBlaster_GUI.cmd`. |
 
-The executable is unsigned. Windows may warn or block launch. Review the [release notes](https://github.com/gavinforsberg/BloatBlaster/releases/tag/v2.5.0) and [SHA-256 checksum](https://github.com/gavinforsberg/BloatBlaster/releases/download/v2.5.0/SHA256SUMS.txt) before running it.
+The executable is unsigned. Windows may warn or block launch. Review the [release notes](https://github.com/gavinforsberg/BloatBlaster/releases/tag/v3.0.0) and [SHA-256 checksum](https://github.com/gavinforsberg/BloatBlaster/releases/download/v3.0.0/SHA256SUMS.txt) before running it.
 
 **Already using 2.5 or later?** Choose **Settings → Check GitHub** to see the latest release notes. Download updates manually and finish any saved setup with the version that started it.
 
@@ -33,11 +34,12 @@ The screenshots use fictional device data. Your own reports and logs can contain
 
 ## Status & roadmap
 
-### New in BloatBlaster v2.5.0
+### New in BloatBlaster v3.0.0
 
-- Use the portable launcher, switch between light and dark themes, or follow the Windows setting.
-- Minimize to the notification area and get a desktop alert when a run finishes or needs attention.
-- Search the activity log, filter warnings and errors, and check GitHub for updates on demand.
+- Choose from 27 built-in Windows settings. Review AI, privacy, ads, Start, taskbar and Explorer settings by group. Every individual setting starts unchecked.
+- Keep app removal in Bloatware. Disabling Widgets leaves Web Experience installed. Bing Search removal is optional.
+- Preview each value, check the delivery report and undo the latest individual changes. [See limits and console examples](docs/technician-guide.md#individual-windows-settings).
+- Review automatic encryption alongside BitLocker, Secure Boot and TPM on the Security page.
 
 ### Driver center
 
@@ -69,6 +71,8 @@ Use 64-bit Windows PowerShell 5.1 with Pester installed. From a clean checkout, 
 
 Include the Windows build, BloatBlaster version, PC model and steps to reproduce the problem in [an issue](https://github.com/gavinforsberg/BloatBlaster/issues). Replace customer details with fictional examples. Leave serial numbers, recovery keys and private logs out of public issues.
 
-## Acknowledgments
+## License and acknowledgments
 
-BloatBlaster uses [WinGet](https://github.com/microsoft/winget-cli) for application management and bundles [Win11Debloat](https://github.com/Raphire/Win11Debloat) under its [included license](Vendors/Win11Debloat/LICENSE).
+BloatBlaster is available under the [MIT License](LICENSE). It uses [WinGet](https://github.com/microsoft/winget-cli) for application management. Windows setting mappings draw on [Win11Debloat](https://github.com/Raphire/Win11Debloat). The native implementation runs entirely inside BloatBlaster. See [third-party notices](THIRD_PARTY_NOTICES.md).
+
+[Privacy](PRIVACY.md) · [Security and vulnerability reporting](SECURITY.md)

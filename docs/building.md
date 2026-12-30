@@ -25,7 +25,7 @@ The [Desktop workflow](../.github/workflows/build.yml) performs the same checks 
 The smoke check extracts into a fresh temporary directory, verifies embedded files against the checkout and checks that extraction refuses an existing destination. For manual inspection, pass `--extract-only <new-folder>` to the executable. This mode skips elevation and does not launch setup.
 
 The unsigned launcher requests elevation and stores its embedded runtime under
-`%ProgramData%\BloatBlaster-Portable\2.5.0-<digest>`. It verifies the bundled files on each
+`%ProgramData%\BloatBlaster-Portable\3.0.0-<digest>`. It verifies the bundled files on each
 launch. Keep using the same executable until any saved run is complete. Supply your own agent
 MSIs and Office files through Settings. The build excludes these files, logs and test data.
 
@@ -58,7 +58,7 @@ Lib\Delivery.ps1                  Device inventory and report generation
 Vendors\Remove-*-Bloatware.ps1    Dell, HP and Lenovo catalogs
 Vendors\VendorCleanup.ps1         Shared manufacturer cleanup helper
 Vendors\Remove_McAfee_ConsumerExtras.ps1
-Vendors\Win11Debloat\             Bundled third-party scripts
+Lib\TweakCatalog.ps1             Native Windows setting definitions
 agents\                           Optional local MSI files, supplied separately
 Tests\                            Regression and GUI smoke checks
 Versions\                         Historical scripts

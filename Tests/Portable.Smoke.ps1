@@ -43,10 +43,8 @@ try {
 
     $required = @('BloatBlaster.ps1','README.md','GUI\BloatBlaster_GUI.ps1','GUI\Run-Setup.ps1',
         'GUI\Updates.ps1','GUI\BloatBlaster.ico','Lib\RunState.ps1','Vendors\VendorCleanup.ps1',
-        'Vendors\Win11Debloat\Win11Debloat.ps1','Vendors\Win11Debloat\LICENSE',
-        'Vendors\Win11Debloat\Assets\Start\start2.bin','Vendors\Win11Debloat\Assets\Images\menu.png',
-        'Vendors\Win11Debloat\Scripts\Get.ps1','Vendors\Win11Debloat\Schemas\MainWindow.xaml',
-        'Vendors\Win11Debloat\Config\Features.json','Vendors\Win11Debloat\Regfiles\Disable_Copilot.reg')
+        'LICENSE','THIRD_PARTY_NOTICES.md','PRIVACY.md','SECURITY.md','Lib\Tweaks.ps1','Lib\TweakCatalog.ps1','GUI\Tweaks.ps1')
+    if (Test-Path -LiteralPath (Join-Path $tree 'Vendors\Win11Debloat')) { throw 'Unexpected legacy scripts.' }
     $required += 'docs\quickstart.md','docs\technician-guide.md','docs\building.md','docs\preview.png','docs\driver-center.png'
     foreach ($area in 'GUI','Lib','Vendors') {
         $required += Get-ChildItem -LiteralPath (Join-Path $root $area) -File |

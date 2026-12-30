@@ -49,7 +49,6 @@ function Get-BBStartupRules {
         @{Name='Microsoft Edge'; Exe='^msedge\.exe$'; Shortcuts=@('Microsoft Edge')}
         @{Name='OneDrive'; Exe='^OneDrive\.exe$'; Shortcuts=@('OneDrive','Microsoft OneDrive')}
         @{Name='Webex'; Exe='^(webex|CiscoCollabHost|webexmta)\.exe$'; Shortcuts=@('Webex','Cisco Webex')}
-        @{Name='Copilot'; Exe='^(copilot|Microsoft\.Copilot)\.exe$'; Shortcuts=@('Copilot','Microsoft Copilot')}
     )
 }
 
@@ -75,11 +74,6 @@ function Get-BBPromoFiles {
 function Get-BBStartupPolicies {
     @(
         @{ Path = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\MSTeams_8wekyb3d8bbwe\TeamsTfwStartupTask'; Name = 'State'; Value = 1 }
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot';          Name = 'TurnOffWindowsCopilot'; Value = 1 }
-        @{ Path = 'HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot';          Name = 'TurnOffWindowsCopilot'; Value = 1 }
-        @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'ShowCopilotButton';     Value = 0 }
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge';                            Name = 'CopilotPageContext';    Value = 0 }
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge';                            Name = 'HubsSidebarEnabled';    Value = 0 }
         @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge';                            Name = 'BackgroundModeEnabled'; Value = 0 }
         @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge';                            Name = 'StartupBoostEnabled';   Value = 0 }
     )
@@ -185,12 +179,7 @@ function Get-BBPlanItems {
                 New-BBItem $Key 'Set' "$($s.Path)\$($s.Name) = $($s.Value)"
             }
         }
-        'Win11Debloat' {
-            foreach ($id in $Settings.debloatOptions) {
-                $label = ($Win11DebloatCatalog | Where-Object { $_.Id -eq $id }).Name
-                New-BBItem $Key 'Apply tweak' "$id - $label"
-            }
-        }
+        'Tweaks' { Get-BBTweakPlan $Settings }
         'StartMenu' {
             foreach ($s in (Get-BBStartPolicies)) {
                 New-BBItem $Key "All accounts - $($s.Label)" "$($s.Key)\$($s.Name) = $($s.Value)"

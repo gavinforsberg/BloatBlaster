@@ -624,7 +624,7 @@
                   <CheckBox x:Name="StepStartup" Margin="0,9" IsChecked="True">
                     <StackPanel>
                       <TextBlock FontWeight="SemiBold" Text="Disable startup apps" TextWrapping="Wrap" />
-                      <TextBlock Style="{StaticResource Caption}" Text="Teams, Edge, OneDrive, Webex and Copilot. Also applies Copilot and Edge policies." Margin="0,3,0,0" />
+                      <TextBlock Style="{StaticResource Caption}" Text="Teams, Edge, OneDrive and Webex. Review Copilot separately in Windows tweaks." Margin="0,3,0,0" />
                     </StackPanel>
                   </CheckBox>
                   <CheckBox x:Name="StepDiskCleanup" Margin="0,9" IsChecked="True">
@@ -724,32 +724,18 @@
                 <StackPanel>
                   <DockPanel Margin="0,0,0,9">
                     <TextBlock FontFamily="Segoe MDL2 Assets" VerticalAlignment="Center" FontSize="17" Text="" Foreground="{DynamicResource Accent}" Margin="0,0,9,0" />
-                    <TextBlock Style="{StaticResource Heading}" Text="Win11Debloat" VerticalAlignment="Center" />
+                    <TextBlock Style="{StaticResource Heading}" Text="Individual settings" VerticalAlignment="Center" />
                   </DockPanel>
-                  <CheckBox x:Name="OptWin11Debloat" Margin="0,9" IsChecked="False">
-                    <StackPanel>
-                      <TextBlock FontWeight="SemiBold" Text="Run Win11Debloat" TextWrapping="Wrap" />
-                      <TextBlock x:Name="W11Hint" Style="{StaticResource Caption}" Text="Checking..." Margin="0,3,0,0" />
-                    </StackPanel>
-                  </CheckBox>
-                  <TextBlock Style="{StaticResource Caption}" Text="Per-user changes apply to the account running setup. Keeping Copilot in Bloatware also excludes its removal tweak." />
-                  <WrapPanel Margin="0,10">
-                    <TextBlock x:Name="W11Count" Style="{StaticResource Caption}" Text="" VerticalAlignment="Center" Margin="0,0,8,0" />
-                    <Button x:Name="W11All" Style="{StaticResource Quiet}" Content="Select all" />
-                    <Button x:Name="W11None" Style="{StaticResource Quiet}" Content="Clear" />
-                    <Button x:Name="W11Defaults" Style="{StaticResource Quiet}" Content="Restore defaults" />
+                  <TextBlock Style="{StaticResource Caption}" Text="Choose only the changes you need. Preview shows the old and new values. Windows edition and organization policies can affect which settings take effect." />
+                  <WrapPanel Margin="0,12,0,0">
+                    <TextBlock x:Name="TweakCount" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                    <Button x:Name="TweakClear" Style="{StaticResource Quiet}" Content="Clear choices" />
+                    <Button x:Name="UndoTweaks" Style="{StaticResource Quiet}" Content="Undo latest tweaks" />
                   </WrapPanel>
-                  <ItemsControl x:Name="W11List">
-                    <ItemsControl.ItemTemplate>
-                      <DataTemplate>
-                        <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay}" Margin="0,6" ToolTip="{Binding Id}">
-                          <TextBlock Text="{Binding Name}" TextWrapping="Wrap" />
-                        </CheckBox>
-                      </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                  </ItemsControl>
+                  <TextBlock Style="{StaticResource Caption}" Margin="0,8,0,0" Text="Undo covers individual settings and automatic encryption. The four preferences above and app removals are separate." />
                 </StackPanel>
               </Border>
+              <StackPanel x:Name="TweakGroups" />
             </StackPanel>
           </ScrollViewer>
         </Grid>
@@ -895,7 +881,7 @@
                 <StackPanel>
                   <DockPanel Margin="0,0,0,9">
                     <TextBlock FontFamily="Segoe MDL2 Assets" VerticalAlignment="Center" FontSize="17" Text="" Foreground="{DynamicResource Accent}" Margin="0,0,9,0" />
-                    <TextBlock Style="{StaticResource Heading}" Text="Optional change" VerticalAlignment="Center" />
+                    <TextBlock Style="{StaticResource Heading}" Text="Optional changes" VerticalAlignment="Center" />
                   </DockPanel>
                   <CheckBox x:Name="OptSmartApp" Margin="0,9" IsChecked="False">
                     <StackPanel>
@@ -903,6 +889,7 @@
                       <TextBlock x:Name="SacHint" Style="{StaticResource Caption}" Text="Checking..." Margin="0,3,0,0" />
                     </StackPanel>
                   </CheckBox>
+                  <StackPanel x:Name="EncryptionChoices" />
                 </StackPanel>
               </Border>
             </StackPanel>

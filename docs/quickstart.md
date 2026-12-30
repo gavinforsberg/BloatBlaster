@@ -2,9 +2,9 @@
 
 ## Choose a download
 
-Download the [Windows portable app](https://github.com/gavinforsberg/BloatBlaster/releases/download/v2.5.0/BloatBlaster-Windows-x64-Portable.exe) or extract the [source ZIP](https://github.com/gavinforsberg/BloatBlaster/archive/refs/tags/v2.5.0.zip) and open `GUI\BloatBlaster_GUI.cmd`. Both use 64-bit Windows PowerShell 5.1. Administrator access is required for a full scan and setup. Use the intended Windows account where possible because some changes apply to the account running setup.
+Download the [Windows portable app](https://github.com/gavinforsberg/BloatBlaster/releases/download/v3.0.0/BloatBlaster-Windows-x64-Portable.exe) or extract the [source ZIP](https://github.com/gavinforsberg/BloatBlaster/archive/refs/tags/v3.0.0.zip) and open `GUI\BloatBlaster_GUI.cmd`. Both use 64-bit Windows PowerShell 5.1. Administrator access is required for a full scan and setup. Use the intended Windows account where possible because some changes apply to the account running setup.
 
-The portable app is unsigned. Download [SHA256SUMS.txt](https://github.com/gavinforsberg/BloatBlaster/releases/download/v2.5.0/SHA256SUMS.txt) from the same release. In the download folder, run the following in PowerShell.
+The portable app is unsigned. Download [SHA256SUMS.txt](https://github.com/gavinforsberg/BloatBlaster/releases/download/v3.0.0/SHA256SUMS.txt) from the same release. In the download folder, run the following in PowerShell.
 
 ```powershell
 Get-FileHash .\BloatBlaster-Windows-x64-Portable.exe -Algorithm SHA256
@@ -17,7 +17,7 @@ Compare all 64 characters with the checksum for that filename, ignoring letter c
 1. Back up important files. For a first test, use a spare PC or a disposable Windows VM.
 2. Open BloatBlaster and accept the administrator prompt. On **Dashboard**, confirm the computer name, activation, power and restart status. Press **F5** to refresh.
 3. Under **Setup steps**, review every selected step. Keep **Create restore point** enabled. The Apps step also upgrades eligible WinGet packages outside the catalog. Disk Cleanup can empty the Recycle Bin.
-4. In **Applications** and **Bloatware**, select what to install and clear anything to keep. AppX removal may affect all accounts and future users. Review **Windows tweaks** separately. The optional Win11Debloat defaults include clearing Start pins for all users.
+4. In **Applications** and **Bloatware**, select what to install and clear anything to keep. AppX removal may affect all accounts and future users. Review **Windows tweaks** separately. Individual settings start unchecked. Clearing Start pins affects all accounts and undo cannot reconstruct them. Review automatic encryption under **Security**.
 5. For a first run, leave firmware and BIOS unchecked. Supply your own Office files and management agent installers in **Settings** if required.
 6. Choose **Scan & Preview** or press **Ctrl+P**. Read the plan in **Activity log**. The preview leaves the existing checkpoint intact. You can close here without applying the plan.
 

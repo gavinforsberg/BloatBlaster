@@ -13,7 +13,7 @@ foreach ($file in $files) {
     if ($syntax.Count) { throw "$($file.Name) failed parsing: $syntax" }
 }
 Write-Host "Parsed $($files.Count) scripts."
-foreach ($suite in 'Workflow.Tests.ps1','Gui.Smoke.ps1','Catalog.Smoke.ps1','Progress.Tests.ps1','Scope.Tests.ps1','Portable.Smoke.ps1') {
+foreach ($suite in 'Tweaks.Tests.ps1','Workflow.Tests.ps1','Gui.Smoke.ps1','Catalog.Smoke.ps1','Progress.Tests.ps1','Scope.Tests.ps1','Portable.Smoke.ps1') {
     & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot $suite)
     if ($LASTEXITCODE -ne 0) { throw "$suite failed." }
 }

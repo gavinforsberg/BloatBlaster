@@ -20,7 +20,7 @@ Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
 # Include runtime sources and upstream assets only. Exclude history, test fixtures, saved
 # settings, logs, backups, installers, local profiles and previous build outputs.
-$files = foreach ($name in 'BloatBlaster.ps1','README.md') {
+$files = foreach ($name in 'BloatBlaster.ps1','README.md','LICENSE','THIRD_PARTY_NOTICES.md','PRIVACY.md','SECURITY.md') {
     Get-Item -LiteralPath (Join-Path $root $name)
 }
 $files += foreach ($name in 'quickstart.md','technician-guide.md','building.md','preview.png','driver-center.png') {
@@ -30,15 +30,6 @@ $files += Get-ChildItem -LiteralPath (Join-Path $root 'GUI') -File |
     Where-Object { $_.Extension -in '.ps1','.cmd','.ico','.xaml','.png' }
 foreach ($area in 'Lib','Vendors') {
     $files += Get-ChildItem -LiteralPath (Join-Path $root $area) -File -Filter '*.ps1'
-}
-$debloat = Join-Path $root 'Vendors\Win11Debloat'
-foreach ($name in 'LICENSE','README.md','Run.bat','Win11Debloat.ps1',
-        'Config\Apps.json','Config\DefaultSettings.json','Config\Features.json') {
-    $files += Get-Item -LiteralPath (Join-Path $debloat $name)
-}
-foreach ($area in 'Assets','Regfiles','Schemas','Scripts') {
-    $files += Get-ChildItem -LiteralPath (Join-Path $debloat $area) -File -Recurse |
-        Where-Object { $_.Extension -in '.ps1','.xaml','.png','.bin','.reg','.txt' }
 }
 
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('BB-Build-' + [guid]::NewGuid().ToString('N'))

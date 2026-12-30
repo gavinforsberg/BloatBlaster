@@ -59,9 +59,16 @@ try {
     Assert-GuiCheck ((New-SetupOptions Setup $id).UpdateScope -eq 'Firmware') 'Firmware choice lost'
     $ui.OptVendorFirmware.IsChecked = $false
     $copilot = $bloatItems | Where-Object Name -eq 'Microsoft.Copilot'
+    Assert-GuiCheck ($tweakBoxes.Count -eq 27 -and !(Get-BBCheckedTweaks)) 'Tweak defaults must be opt-in'
+    Assert-GuiCheck (!$tweakBoxes.DisableBitlockerAutoEncryption.IsChecked -and !$tweakBoxes.ClearStartAllUsers.IsChecked) 'Unexpected sensitive choice'
+    Assert-GuiCheck (!($bloatItems | Where-Object Name -eq 'Microsoft.BingSearch').IsChecked) 'Bing Search must be optional'
+    $tweakBoxes.DisableCopilot.IsChecked = $true
     $copilot.IsChecked = $false
     Update-StepSelection
-    Assert-GuiCheck (!($w11Items | Where-Object { $_.Id -eq 'DisableCopilot' -and $_.IsChecked })) 'Keep was ignored'
+    Assert-GuiCheck (!$tweakBoxes.DisableCopilot.IsChecked -and !$tweakBoxes.DisableCopilot.IsEnabled) 'Keep was ignored'
+    $tweakBoxes.ShowKnownFileExt.IsChecked = $true
+    Assert-GuiCheck ((New-SetupOptions Preview $id).WindowsTweaks -contains 'ShowKnownFileExt') 'Native option not passed to preview'
+    $tweakBoxes.ShowKnownFileExt.IsChecked = $false
     Add-LogLine 'WARNING: Check status'
     Add-LogLine 'ERROR: Another message'
     Add-LogLine 'Normal'
@@ -77,7 +84,6 @@ try {
     $ui.AgentsBox.Text = '  '
     $optItems = @([pscustomobject]@{ IsChecked = $true; Id = '7zip.7zip' })
     $bloatItems = @()
-    $w11Items = @()
     $id = [guid]::NewGuid().ToString('D')
     $state.SessionId = $id
     $state.PlanHash = 'previous'

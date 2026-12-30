@@ -63,10 +63,15 @@ function Save-BBRun {
     param($Run)
     Update-BBRunFlags $Run
     $Run.Updated = [DateTime]::Now.ToString('o')
+    Write-BBPrivateFile 'latest.json' $Run
+}
+
+function Write-BBPrivateFile {
+    param([string]$Name,$Data)
     $folder = Get-BBStateFolder -Create
-    $path = Join-Path $folder 'latest.json'
+    $path = Join-Path $folder $Name
     $temp = Join-Path $folder ([guid]::NewGuid().ToString('N') + '.tmp')
-    $body = $Run | ConvertTo-Json -Depth 12 -Compress
+    $body = $Data | ConvertTo-Json -Depth 12 -Compress
     try {
         [IO.File]::WriteAllText($temp, $body, [Text.UTF8Encoding]::new($false))
         # Files created under an elevated token can be owned by the named user.
@@ -103,7 +108,7 @@ function Get-BBSelectedSteps {
         Drivers='Driver and firmware updates'
         Power='Power settings'
         Startup='Startup apps'
-        Win11Debloat='Win11Debloat'
+        Tweaks='Windows tweaks'
         StartMenu='Start menu'
         Privacy='Privacy settings'
         Taskbar='Taskbar pins'
@@ -118,7 +123,7 @@ function Get-BBSelectedSteps {
     $choices = @{
         McAfee=$Settings.doMcAfee; VendorBloat=$Settings.doVendorBloat
         SmartAppControl=$Settings.doSac; Drivers=$Settings.doDrivers
-        Win11Debloat=$Settings.doWin11Debloat; StartMenu=$Settings.doStart
+        Tweaks=([bool]$Settings.TweakIds.Count); StartMenu=$Settings.doStart
         Privacy=$Settings.doPrivacy; Taskbar=$Settings.doTaskbar; TimeZone=$Settings.doTimeZone
         Office=$Settings.doOffice; Bios=$Settings.doBios
     }

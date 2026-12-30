@@ -49,6 +49,7 @@ $script:BBPackageDetails = @{
     'king.com.BubbleWitch3Saga' = 'Bubble Witch 3 Saga','Games','Low','Optional game. Unsynced progress may be lost.'
     'king.com.CandyCrushSaga' = 'Candy Crush Saga','Games','Low','Optional game. Unsynced progress may be lost.'
     'king.com.CandyCrushSodaSaga' = 'Candy Crush Soda Saga','Games','Low','Optional game. Unsynced progress may be lost.'
+    'Microsoft.BingSearch' = 'Bing Search','Utilities','Medium','Optional search app. Keep to retain the app or hide online suggestions in Windows tweaks.'
     'Microsoft.BingNews' = 'Microsoft News','Media','Low','Optional news feed. Removing it also removes the app notifications.'
     'Microsoft.BingWeather' = 'MSN Weather','Utilities','Low','Optional forecast app. Removing it stops its weather alerts.'
     'Microsoft.Copilot' = 'Microsoft Copilot','Utilities','Medium','Standalone assistant. Check whether the user relies on it.'
