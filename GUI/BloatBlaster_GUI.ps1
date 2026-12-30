@@ -16,7 +16,7 @@
     It re-launches itself elevated if needed. Use -ScriptPath to point at another copy.
 
 .PARAMETER ScriptPath
-    Path to the BloatBlaster script. Defaults to the first BloatBlaster script found next to this file.
+    Path to the BloatBlaster script. Defaults to the script in the parent directory.
 
 .PARAMETER NoElevate
     Open without elevating (preview only; Run is disabled).
@@ -59,6 +59,9 @@ if ((-not $isAdmin -and -not $NoElevate) -or -not $isSta) {
 #endregion
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
+$packageRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $packageRoot 'Lib\RunState.ps1')
+$launcherPath = Join-Path $PSScriptRoot 'Run-Setup.ps1'
 
 #region ---------- Helper types ----------
 
@@ -135,6 +138,8 @@ namespace BloatBlasterGui {
     public class Runner {
         public ConcurrentQueue<string> Lines = new ConcurrentQueue<string>();
         public Process Proc;
+        public volatile bool OutputClosed;
+        public volatile bool ErrorClosed;
 
         public void Start(string exe, string args, string workDir) {
             var psi = new ProcessStartInfo(exe, args);
@@ -148,20 +153,14 @@ namespace BloatBlasterGui {
             psi.StandardErrorEncoding = Encoding.UTF8;
             Proc = new Process();
             Proc.StartInfo = psi;
-            Proc.OutputDataReceived += (s, e) => { if (e.Data != null) Lines.Enqueue(e.Data); };
-            Proc.ErrorDataReceived  += (s, e) => { if (e.Data != null) Lines.Enqueue("ERROR: " + e.Data); };
+            Proc.OutputDataReceived += (s, e) => { if (e.Data == null) OutputClosed = true; else Lines.Enqueue(e.Data); };
+            Proc.ErrorDataReceived  += (s, e) => { if (e.Data == null) ErrorClosed = true; else Lines.Enqueue("ERROR: " + e.Data); };
             Proc.Start();
             Proc.StandardInput.Close();   // nothing should ever prompt; EOF instead of hanging
             Proc.BeginOutputReadLine();
             Proc.BeginErrorReadLine();
         }
 
-        // Kills the script and everything it started (winget, msiexec, cleanmgr...)
-        public void KillTree() {
-            if (Proc == null || Proc.HasExited) return;
-            var k = Process.Start(new ProcessStartInfo("taskkill.exe", "/T /F /PID " + Proc.Id) { CreateNoWindow = true, UseShellExecute = false });
-            k.WaitForExit(15000);
-        }
     }
 }
 '@
@@ -257,8 +256,10 @@ function Read-BloatBlasterScript {
     }
 
     [pscustomobject]@{
-        Path             = $Path
-        SupportsGui      = $params.ContainsKey('Unattended') -and $params.ContainsKey('SkipStep')
+        Path             = (Get-Item -LiteralPath $Path).FullName
+        SupportsGui      = $params.ContainsKey('Unattended') -and $params.ContainsKey('SkipStep') -and
+                           $params.ContainsKey('SessionId') -and $params.ContainsKey('PlanOnly') -and
+                           $params.ContainsKey('Resume') -and $params.ContainsKey('RetryFailed')
         SupportsSac      = $params.ContainsKey('DisableSmartAppControl')
         SupportsStart    = $params.ContainsKey('CleanStartMenu')
         SupportsPrivacy  = $params.ContainsKey('SetPrivacy')
@@ -279,23 +280,13 @@ function Read-BloatBlasterScript {
     }
 }
 
-function ConvertTo-PSLiteral {
-    param([string]$Value)
-    "'" + $Value.Replace("'", "''") + "'"
-}
-
-function ConvertTo-PSArrayLiteral {
-    param([string[]]$Values)
-    if (-not $Values -or $Values.Count -eq 0) { return '@()' }
-    '@(' + (($Values | ForEach-Object { ConvertTo-PSLiteral $_ }) -join ', ') + ')'
-}
-
 #endregion
 
 #region ---------- Step definitions (in run order) ----------
 
 # Section = the Write-Section title the script prints when the step starts
 $StepDefs = @(
+    @{ Key = 'RestorePoint';  Name = 'Restore point';   Section = 'System Restore point';          Box = 'StepRestorePoint' }
     @{ Key = 'WinGet';        Name = 'WinGet';          Section = 'Updating App Installer and verifying WinGet'; Box = 'StepWinGet' }
     @{ Key = 'WindowsUpdate'; Name = 'Windows Update';  Section = 'Windows Update';                Box = 'StepWindowsUpdate' }
     @{ Key = 'Bloatware';     Name = 'Bloatware';       Section = 'Targeted application removal'; Box = 'StepBloatware' }
@@ -312,7 +303,6 @@ $StepDefs = @(
     @{ Key = 'Taskbar';       Name = 'Taskbar';         Section = 'Taskbar pins';                  Box = 'OptTaskbar' }
     @{ Key = 'TimeZone';      Name = 'Time zone';       Section = 'Time zone';                     Box = 'OptTimeZone' }
     @{ Key = 'DiskCleanup';   Name = 'Disk Cleanup';    Section = 'Disk Cleanup';                  Box = 'StepDiskCleanup' }
-    @{ Key = 'RestorePoint';  Name = 'Restore point';   Section = 'System Restore point';          Box = 'StepRestorePoint' }
     @{ Key = 'Agents';        Name = 'Agents';          Section = 'Management agents';             Box = 'StepAgents' }
     @{ Key = 'Office';        Name = 'Microsoft 365';   Section = 'Microsoft 365';                 Box = 'OptOffice' }
     @{ Key = 'Bios';          Name = 'BIOS update';     Section = 'BIOS update*';                  Box = 'OptVendorBios' }
@@ -422,7 +412,7 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
         </StackPanel>
         <StackPanel Orientation="Horizontal">
           <TextBlock Text="BloatBlaster" Foreground="White" FontSize="21" FontWeight="Bold"/>
-          <TextBlock Text="New PC setup" Foreground="#9CA3AF" FontSize="13" Margin="12,0,0,3" VerticalAlignment="Bottom"/>
+          <TextBlock Text="Device setup" Foreground="#B4C5DC" FontSize="13" Margin="12,0,0,3" VerticalAlignment="Bottom"/>
         </StackPanel>
       </DockPanel>
     </Border>
@@ -449,6 +439,10 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
               <StackPanel Margin="12,0,12,12">
                 <TextBlock Style="{StaticResource Section}" Text="SETUP STEPS"/>
 
+                <CheckBox x:Name="StepRestorePoint" Style="{StaticResource StepBox}" IsChecked="True">
+                  <StackPanel Margin="4,0,0,0"><TextBlock Text="Create restore point" FontWeight="SemiBold"/>
+                    <TextBlock Style="{StaticResource Hint}" Text="Creates a recovery point before setup begins."/></StackPanel>
+                </CheckBox>
                 <CheckBox x:Name="StepWinGet" Style="{StaticResource StepBox}" IsChecked="True">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Verify / repair WinGet" FontWeight="SemiBold"/>
                     <TextBlock Style="{StaticResource Hint}" Text="Updates App Installer. Required for app installs."/></StackPanel>
@@ -465,7 +459,7 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                 </DockPanel>
                 <CheckBox x:Name="StepBloatware" Style="{StaticResource StepBox}" IsChecked="True">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Remove bloatware" FontWeight="SemiBold"/>
-                    <TextBlock x:Name="BloatHint" Style="{StaticResource Hint}" Text="Apps checked on the Bloatware tab, plus Dropbox promotions."/></StackPanel>
+                    <TextBlock x:Name="BloatHint" Style="{StaticResource Hint}" Text="Checked apps, Dropbox promotions and OEM Start menu shortcuts."/></StackPanel>
                 </CheckBox>
                 <CheckBox x:Name="StepApps" Style="{StaticResource StepBox}" IsChecked="True">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Install and upgrade apps" FontWeight="SemiBold"/>
@@ -482,10 +476,6 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                 <CheckBox x:Name="StepDiskCleanup" Style="{StaticResource StepBox}" IsChecked="True">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Disk Cleanup" FontWeight="SemiBold"/>
                     <TextBlock Style="{StaticResource Hint}" Text="Temp files, error reports, update caches, Recycle Bin. Never Downloads."/></StackPanel>
-                </CheckBox>
-                <CheckBox x:Name="StepRestorePoint" Style="{StaticResource StepBox}" IsChecked="True">
-                  <StackPanel Margin="4,0,0,0"><TextBlock Text="Create restore point" FontWeight="SemiBold"/>
-                    <TextBlock Style="{StaticResource Hint}" Text="Enables System Restore on C: and saves 'Initial Setup'."/></StackPanel>
                 </CheckBox>
                 <CheckBox x:Name="StepAgents" Style="{StaticResource StepBox}" IsChecked="True">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Install management agents" FontWeight="SemiBold"/>
@@ -513,7 +503,7 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
 
                 <TextBlock Style="{StaticResource Section}" Text="MCAFEE"/>
                 <CheckBox x:Name="OptMcAfee" Style="{StaticResource StepBox}">
-                  <StackPanel Margin="4,0,0,0"><TextBlock Text="Remove McAfee software" FontWeight="SemiBold"/>
+                  <StackPanel Margin="4,0,0,0"><TextBlock Text="Remove McAfee apps, Store packages and extensions" FontWeight="SemiBold"/>
                     <TextBlock x:Name="McAfeeHint" Style="{StaticResource Hint}" Text="Checking..."/></StackPanel>
                 </CheckBox>
                 <CheckBox x:Name="OptMcAfeeClose" Style="{StaticResource StepBox}" Margin="22,2,0,5" IsEnabled="False">
@@ -527,7 +517,7 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                     <TextBlock x:Name="W11Hint" Style="{StaticResource Hint}" Text="Checking..."/></StackPanel>
                 </CheckBox>
 
-                <TextBlock Style="{StaticResource Section}" Text="OPTIONAL (THE SCRIPT USED TO ASK THESE)"/>
+                <TextBlock Style="{StaticResource Section}" Text="OPTIONAL SETTINGS"/>
                 <CheckBox x:Name="OptStartMenu" Style="{StaticResource StepBox}">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Clean up the Start menu" FontWeight="SemiBold"/>
                     <TextBlock x:Name="StartMenuHint" Style="{StaticResource Hint}" Text="Turns off recent files and 'Show mobile device in Start' for every account (local Group Policy)."/></StackPanel>
@@ -538,7 +528,7 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                 </CheckBox>
                 <CheckBox x:Name="OptTaskbar" Style="{StaticResource StepBox}">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Set taskbar pins" FontWeight="SemiBold"/>
-                    <TextBlock Style="{StaticResource Hint}" Text="Clears the taskbar and pins only File Explorer, Firefox and PowerShell. Applies at the next sign-in; new user profiles get it too."/></StackPanel>
+                    <TextBlock Style="{StaticResource Hint}" Text="Requests Explorer, Firefox and PowerShell pins at next sign-in for this account and new users. Keeps Explorer running."/></StackPanel>
                 </CheckBox>
                 <CheckBox x:Name="OptTimeZone" Style="{StaticResource StepBox}">
                   <StackPanel Margin="4,0,0,0"><TextBlock Text="Set time zone to Central" FontWeight="SemiBold"/>
@@ -649,7 +639,7 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                 <DockPanel>
                   <Button x:Name="ScriptReload" DockPanel.Dock="Right" Style="{StaticResource Small}" Content="Reload"/>
                   <Button x:Name="ScriptBrowse" DockPanel.Dock="Right" Style="{StaticResource Small}" Content="Browse"/>
-                  <TextBox x:Name="ScriptBox"/>
+                  <TextBox x:Name="ScriptBox" IsReadOnly="True" ToolTip="Use Browse to load a different setup script."/>
                 </DockPanel>
                 <TextBlock x:Name="ScriptStatus" Style="{StaticResource Hint}" Margin="2,4,0,0"/>
 
@@ -692,8 +682,9 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
               <TextBlock x:Name="Elapsed" DockPanel.Dock="Right" Foreground="#6B7280" VerticalAlignment="Center" FontFamily="Cascadia Mono, Consolas"/>
               <TextBlock x:Name="StatusTitle" Text="Ready" FontSize="17" FontWeight="SemiBold" Foreground="#111827"/>
             </DockPanel>
-            <TextBlock x:Name="StatusDetail" Style="{StaticResource Hint}" Margin="0,2,0,0" Text="Choose steps on the left, then Run setup."/>
+            <TextBlock x:Name="StatusDetail" Style="{StaticResource Hint}" Margin="0,2,0,0" Text="Choose steps, then scan to preview changes before running setup." MaxHeight="54" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
             <ProgressBar x:Name="Progress" Height="6" Margin="0,10,0,12" Foreground="#2563EB" Background="#E5E7EB" BorderThickness="0"/>
+            <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="100">
             <ItemsControl x:Name="StepChips">
               <ItemsControl.ItemsPanel>
                 <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
@@ -709,8 +700,53 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
+            </ScrollViewer>
           </StackPanel>
-          <Border CornerRadius="6" Background="#0B1220" Padding="4" Margin="0,6,0,0">
+          <Border DockPanel.Dock="Bottom" Background="#F1F5FA" CornerRadius="6" Margin="0,8,0,0" Padding="10,8">
+            <DockPanel>
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="ResumeBtn" Style="{StaticResource Small}" Content="Resume" IsEnabled="False" ToolTip="Continue unfinished steps with the saved settings."/>
+                <Button x:Name="RetryBtn" Style="{StaticResource Small}" Content="Retry failed steps" IsEnabled="False" ToolTip="Retry failed steps with the saved settings."/>
+              </StackPanel>
+              <StackPanel VerticalAlignment="Center">
+                <TextBlock x:Name="LastRunTitle" FontSize="12" FontWeight="SemiBold" Foreground="#334155" Text="No saved run" TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="LastRunDetail" Style="{StaticResource Hint}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+          <TabControl x:Name="ResultsTabs" Margin="0,8,0,0" BorderBrush="#E2E8F0" Padding="0">
+            <TabItem x:Name="DeviceTab" Header="Device overview">
+              <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="10,12,10,10">
+                  <DockPanel Margin="4,0,4,10">
+                    <Button x:Name="RefreshDevice" DockPanel.Dock="Right" Content="Refresh" Style="{StaticResource Small}" VerticalAlignment="Center"/>
+                    <Button x:Name="Warranty" DockPanel.Dock="Right" Content="Warranty" Style="{StaticResource Small}" Visibility="Collapsed" VerticalAlignment="Center" ToolTip="Open the manufacturer's warranty form. The serial number stays local."/>
+                    <StackPanel>
+                      <TextBlock x:Name="DeviceName" Text="Reading device details..." Foreground="#163052" FontWeight="SemiBold" FontSize="16" TextWrapping="Wrap"/>
+                      <TextBlock x:Name="DeviceDetail" Style="{StaticResource Hint}" Margin="0,2,0,0"/>
+                    </StackPanel>
+                  </DockPanel>
+                  <ItemsControl x:Name="DeviceFacts">
+                    <ItemsControl.ItemsPanel>
+                      <ItemsPanelTemplate><UniformGrid Columns="2"/></ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate>
+                        <Border Background="#F4F7FB" CornerRadius="6" Margin="3" Padding="12,8">
+                          <StackPanel>
+                            <TextBlock Text="{Binding Label}" FontSize="11" Foreground="#526680" FontWeight="Normal"/>
+                            <TextBlock Text="{Binding Value}" FontSize="13" Foreground="{Binding Color}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,2,0,0" ToolTip="{Binding Value}"/>
+                          </StackPanel>
+                        </Border>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                  <TextBlock x:Name="DeviceHardware" Margin="4,8,4,0" Style="{StaticResource Hint}"/>
+                </StackPanel>
+              </ScrollViewer>
+            </TabItem>
+            <TabItem x:Name="OutputTab" Header="Activity">
+          <Border CornerRadius="6" Background="#0B1220" Padding="4" Margin="0,0,0,0">
             <ListBox x:Name="Console" Background="Transparent" BorderThickness="0"
                      FontFamily="Cascadia Mono, Consolas" FontSize="12" SelectionMode="Extended"
                      VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
@@ -727,6 +763,8 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
               </ListBox.ItemTemplate>
             </ListBox>
           </Border>
+            </TabItem>
+          </TabControl>
         </DockPanel>
       </Border>
     </Grid>
@@ -735,12 +773,16 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
     <Border Grid.Row="3" Padding="16,14">
       <DockPanel>
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-          <Button x:Name="OpenLogs" Style="{StaticResource Btn}" Content="Open logs"/>
-          <Button x:Name="CopyOutput" Style="{StaticResource Btn}" Content="Copy output"/>
-          <Button x:Name="StopBtn" Style="{StaticResource Danger}" Content="Stop" IsEnabled="False"/>
+          <Button x:Name="StopBtn" Style="{StaticResource Danger}" Content="Stop after step" IsEnabled="False"/>
+          <Button x:Name="PreviewBtn" Style="{StaticResource Btn}" Content="Scan &amp; Preview" ToolTip="Check the selected steps without applying changes."/>
           <Button x:Name="RunBtn" Style="{StaticResource Primary}" Content="Run setup"/>
         </StackPanel>
-        <TextBlock x:Name="FooterText" Foreground="#6B7280" VerticalAlignment="Center"/>
+        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+          <Button x:Name="OpenReport" Style="{StaticResource Small}" Margin="0" Content="Open report" IsEnabled="False"/>
+          <Button x:Name="OpenLogs" Style="{StaticResource Small}" Content="Open logs"/>
+          <Button x:Name="CopyOutput" Style="{StaticResource Small}" Content="Copy output"/>
+        </StackPanel>
+        <TextBlock x:Name="FooterText" Foreground="#526680" FontSize="12" HorizontalAlignment="Center" Margin="10,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
       </DockPanel>
     </Border>
   </Grid>
@@ -752,6 +794,11 @@ $SkippableSteps = 'WinGet', 'WindowsUpdate', 'Bloatware', 'Apps', 'Power', 'Star
 #region ---------- Build window ----------
 
 $window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$area = [System.Windows.SystemParameters]::WorkArea
+$window.MinWidth  = [Math]::Min($window.MinWidth, $area.Width)
+$window.MinHeight = [Math]::Min($window.MinHeight, $area.Height)
+$window.Width     = [Math]::Min($window.Width, $area.Width)
+$window.Height    = [Math]::Min($window.Height, $area.Height)
 $ui = @{}
 $xaml.SelectNodes('//*[@*[local-name()="Name"]]') | ForEach-Object {
     $name = $_.Attributes | Where-Object { $_.LocalName -eq 'Name' } | Select-Object -First 1 -ExpandProperty Value
@@ -774,15 +821,19 @@ $state = @{
     Script      = $null      # parsed script info
     Runner      = $null
     Running     = $false
-    ExitSeen    = $false
-    Stopped     = $false
+    StopRequested = $false
+    CloseWhenDone = $false
+    Mode        = $null
+    SessionId   = $null
+    Result      = $null
+    LastRun     = $null
+    ReportPath  = $null
+    Scan        = $null
     Current     = $null      # running StepItem
     DoneCount   = 0
     WarnCount   = 0
-    Reboot      = $false
     LogFile     = $null
     LastBlank   = $false
-    Launcher    = $null
     Clock       = New-Object System.Diagnostics.Stopwatch
 }
 
@@ -797,6 +848,94 @@ if (-not $isAdmin) {
 
 #region ---------- UI helpers ----------
 
+function Show-DeviceInfo {
+    param($Device)
+    $ui.DeviceName.Text = "$($Device.Manufacturer) $($Device.Model)"
+    $ui.DeviceDetail.Text = "$($Device.ComputerName)  |  Serial $($Device.SerialNumber)  |  $($Device.WindowsEdition) $($Device.WindowsVersion)  ($($Device.WindowsBuild))"
+    $checked = try { ([DateTimeOffset]$Device.CollectedAt).ToLocalTime().ToString('t') } catch { 'Unknown' }
+    $ui.DeviceHardware.Text = "$($Device.Processor)  |  Checked $checked"
+    $ui.Warranty.Visibility = if ($Device.WarrantyUrl -like 'https://*') { 'Visible' } else { 'Collapsed' }
+    $ui.Warranty.Tag = $Device.WarrantyUrl
+    $labels = [ordered]@{
+        PendingReboot = 'Restart pending'; Activation = 'Windows activation'
+        BitLocker = 'BitLocker'; SecureBoot = 'Secure Boot'
+        TPM = 'TPM'; BatteryHealth = 'Battery health'
+        Memory = 'Memory'; Storage = 'Storage'
+    }
+    $ui.DeviceFacts.ItemsSource = @(
+        foreach ($key in $labels.Keys) {
+            $value = [string]$Device.$key
+            $color = '#152D4B'
+            if ($value -eq 'Unknown') { $color = '#64748B' }
+            if (($key -eq 'PendingReboot' -and $value -eq 'Yes') -or $value -like '*Disabled' -or $value -in 'Not activated','Protection off','Protection suspended','Not detected') { $color = '#A5440A' }
+            if (($key -eq 'PendingReboot' -and $value -eq 'No') -or $value -like '*Enabled' -or $value -in 'Activated','Protection on') { $color = '#047857' }
+            [pscustomobject]@{ Label = $labels[$key]; Value = $value; Color = $color }
+        }
+    )
+}
+
+# Hardware and licensing queries can be slow. Only update WPF controls on the dispatcher.
+$deviceTimer = New-Object System.Windows.Threading.DispatcherTimer
+$deviceTimer.Interval = [TimeSpan]::FromMilliseconds(300)
+$deviceTimer.Add_Tick({
+    if (-not $state.Scan.Handle.IsCompleted) { return }
+    $deviceTimer.Stop()
+    try {
+        $data = @($state.Scan.Worker.EndInvoke($state.Scan.Handle))
+        if (-not $data.Count) { throw 'No device information was returned.' }
+        Show-DeviceInfo $data[-1]
+    }
+    catch {
+        $ui.DeviceName.Text = 'Could not refresh device details'
+        $ui.DeviceDetail.Text = $_.Exception.Message
+    }
+    finally {
+        $state.Scan.Worker.Dispose()
+        $state.Scan = $null
+        $ui.RefreshDevice.IsEnabled = $true
+    }
+})
+
+function Update-DeviceInfo {
+    if ($state.Scan) { return }
+    $worker = [PowerShell]::Create()
+    try {
+        [void]$worker.AddScript({
+            param($root)
+            . (Join-Path $root 'Lib\Delivery.ps1')
+            Get-BBDeviceInfo
+        }).AddArgument($packageRoot)
+        $state.Scan = @{ Worker = $worker; Handle = $worker.BeginInvoke() }
+        $ui.RefreshDevice.IsEnabled = $false
+        $deviceTimer.Start()
+    }
+    catch {
+        $worker.Dispose()
+        $ui.DeviceDetail.Text = $_.Exception.Message
+    }
+}
+
+function Update-LastRun {
+    $ui.LastRunTitle.Text = 'No saved run'
+    $ui.LastRunDetail.Text = 'For this device and account'
+    $state.LastRun = $null
+    $state.ReportPath = $null
+    try {
+        $saved = Get-BBLastRun
+        if ($saved) {
+            $state.LastRun = $saved
+            $state.ReportPath = $saved.ReportPath
+            $ui.LastRunTitle.Text = "Last run  /  $($saved.Status)"
+            $ui.LastRunDetail.Text = try { ([DateTimeOffset]$saved.Updated).ToLocalTime().ToString('g') } catch { [string]$saved.Updated }
+        }
+    }
+    catch {
+        $ui.LastRunTitle.Text = 'Saved run unavailable'
+        $ui.LastRunDetail.Text = $_.Exception.Message
+    }
+    Update-Summary
+}
+
 function Confirm-Action {
     param([string]$Message, [string]$Title, [string]$Icon = 'Question')
     ([System.Windows.MessageBox]::Show($window, $Message, $Title, 'YesNo', $Icon)) -eq 'Yes'
@@ -810,6 +949,8 @@ function Show-Banner {
 
 function Get-StepEnabled {
     param([string]$Key)
+    if ($Key -eq 'Agents' -and (-not $ui.AgentsBox.Text.Trim() -or -not $state.HasAgentFiles)) { return $false }
+    if ($Key -eq 'Win11Debloat' -and -not ($w11Items | Where-Object IsChecked)) { return $false }
     $def = $StepDefs | Where-Object { $_.Key -eq $Key }
     [bool]$ui[$def.Box].IsChecked
 }
@@ -830,12 +971,13 @@ function Update-Summary {
     }
 
     $steps = @($StepDefs | Where-Object { Get-StepEnabled $_.Key })
-    $ui.FooterText.Text = '{0} step{1}  |  {2} optional app{3}  |  {4} bloatware app{5}' -f `
-        $steps.Count, $(if ($steps.Count -eq 1) { '' } else { 's' }),
-        $optSel,      $(if ($optSel -eq 1) { '' } else { 's' }),
-        $bloatSel,    $(if ($bloatSel -eq 1) { '' } else { 's' })
-
-    $ui.RunBtn.IsEnabled = (-not $state.Running) -and $isAdmin -and $state.Script -and $state.Script.SupportsGui -and $steps.Count -gt 0
+    $ui.FooterText.Text = if ($state.Running) { $state.Mode } else { "$($steps.Count) steps selected" }
+    $canStart = (-not $state.Running) -and $isAdmin -and $state.Script -and $state.Script.SupportsGui
+    $ui.RunBtn.IsEnabled = $canStart -and $steps.Count -gt 0
+    $ui.PreviewBtn.IsEnabled = $ui.RunBtn.IsEnabled
+    $ui.ResumeBtn.IsEnabled = $canStart -and $state.LastRun.CanResume
+    $ui.RetryBtn.IsEnabled = $canStart -and $state.LastRun.CanRetry
+    $ui.OpenReport.IsEnabled = [bool]$state.ReportPath -and (-not $state.Running)
 }
 
 # Same logic as Get-SmartAppControlState in the script: On, Evaluation, Off or NotAvailable
@@ -925,7 +1067,7 @@ function Update-VendorOption {
             'DCU'   { 'Finishes on the next restart; Dell Command Update suspends BitLocker itself.' }
             default { 'Finishes on the next restart.' }
         }
-        $ui.VendorBiosHint.Text = "Last step of setup. Needs AC power; BitLocker is suspended for one restart. $restart"
+        $ui.VendorBiosHint.Text = "Last step. Requires AC power and checks BitLocker before updating. $restart"
     }
     else {
         $ui.OptVendorBios.IsChecked = $false; $ui.OptVendorBios.IsEnabled = $false
@@ -1034,8 +1176,10 @@ function Update-StepSelection {
 
 function Update-PathStatus {
     $agents = $ui.AgentsBox.Text.Trim()
+    $state.HasAgentFiles = $false
     if ($agents -and (Test-Path -LiteralPath $agents -PathType Container)) {
         $msis = @(Get-ChildItem -LiteralPath $agents -Filter *.msi -File -ErrorAction SilentlyContinue)
+        $state.HasAgentFiles = $msis.Count -gt 0
         $ui.AgentsStatus.Text       = if ($msis.Count) { "$([char]0x2714) $($msis.Count) MSI(s): $(($msis.Name) -join ', ')" } else { "$([char]0x26A0) Folder exists but has no MSI files." }
         $ui.AgentsStatus.Foreground = if ($msis.Count) { '#047857' } else { '#B45309' }
         $ui.AgentsHint.Text         = if ($msis.Count) { "$($msis.Count) MSI(s) in the agents folder." } else { 'The agents folder has no MSI files; this step will be skipped.' }
@@ -1114,7 +1258,7 @@ function Import-ScriptInfo {
     $ui.ScriptStatus.Foreground = '#047857'
 
     if (-not $info.SupportsGui) {
-        Show-Banner "This version of $(Split-Path -Leaf $Path) has no -Unattended / -SkipStep parameters, so the GUI can't drive it. Use the current BloatBlaster.ps1."
+        Show-Banner 'This script does not support the current GUI. Load the matching BloatBlaster.ps1.'
     }
     elseif (-not $isAdmin) {
         Show-Banner 'Preview mode: not running as administrator, so Run setup is disabled.'
@@ -1164,6 +1308,7 @@ function Complete-CurrentStep {
 function Enter-Section {
     param([string]$Title)
 
+    if ($state.Mode -eq 'Preview' -or $state.StopRequested) { return }
     if ($Title -eq 'Summary') {
         Complete-CurrentStep
         $ui.StatusTitle.Text = 'Wrapping up...'
@@ -1185,6 +1330,7 @@ function Enter-Section {
 function Add-LogLine {
     param([string]$Text)
 
+    if ($Text -match '^BBRESULT (.+)$') { Read-SetupResult $Matches[1]; return }
     # Drop winget spinner / progress bar noise
     if ($Text -match '^\s*[-\\|/]\s*$' -or $Text -match "[$([char]0x2588)$([char]0x2592)]") { return }
     if ([string]::IsNullOrWhiteSpace($Text)) {
@@ -1214,7 +1360,6 @@ function Add-LogLine {
         $color = '#34D399'
     }
 
-    if ($Text -match 'A reboot is required') { $state.Reboot = $true }
     if ($Text -match '^Log: (.+)$') { $state.LogFile = $Matches[1].Trim() }
 
     $logItems.Add((New-Object BloatBlasterGui.LogLine -Property @{ Text = $Text; Color = $color; Weight = $weight }))
@@ -1224,43 +1369,91 @@ function Set-RunningUi {
     param([bool]$Running)
     $state.Running = $Running
     $ui.ConfigPanel.IsEnabled = -not $Running
-    $ui.StopBtn.IsEnabled     = $Running
-    $ui.RunBtn.Content        = if ($Running) { 'Running...' } else { 'Run setup' }
+    $ui.StopBtn.IsEnabled = $Running -and ($state.Mode -ne 'Preview') -and (-not $state.StopRequested)
+    $ui.RunBtn.Content = if ($Running -and $state.Mode -ne 'Preview') { 'Running...' } else { 'Run setup' }
+    $ui.PreviewBtn.Content = if ($Running -and $state.Mode -eq 'Preview') { 'Scanning...' } else { 'Scan & Preview' }
     Update-Summary
+}
+
+function Read-SetupResult {
+    param([string]$Json)
+    try {
+        $record = ConvertFrom-Json -InputObject $Json -ErrorAction Stop
+        if ($record.SessionId -ne $state.SessionId -or $record -is [array]) { return }
+        if ($record.Status -notin 'Preview','Completed','Failed','Stopped','RebootRequired','Attention') { return }
+        if ($state.Result) { $state.DuplicateResult = $true; return }
+        $state.Result = $record
+    }
+    catch { return }
 }
 
 function Complete-Run {
     $timer.Stop()
     $state.Clock.Stop()
     $code = try { $state.Runner.Proc.ExitCode } catch { -1 }
-
-    if ($state.Stopped) {
+    $state.Runner.Proc.Dispose()
+    $state.Runner = $null
+    if ($state.StopRequested) { Remove-Item -LiteralPath $state.StopPath -Force -ErrorAction SilentlyContinue }
+    $result = $state.Result
+    $preview = $state.Mode -eq 'Preview'
+    $success = $result.Status -in 'Preview','Completed'
+    $ui.StatusTitle.Foreground = '#A5440A'
+    $ui.Progress.IsIndeterminate = $false
+    if (-not $result -or $state.DuplicateResult -or
+        ($success -and ($code -ne 0 -or $preview -ne ($result.Status -eq 'Preview')))) {
         Complete-CurrentStep -As 'stopped'
-        $ui.StatusTitle.Text = 'Stopped'
+        $ui.StatusTitle.Text = 'Unable to verify completion'
         $ui.StatusTitle.Foreground = '#B91C1C'
-        $ui.StatusDetail.Text = 'Setup was stopped before it finished. Check the log, and re-run what is left.'
+        $ui.StatusDetail.Text = "No valid completion record for this session (exit $code). Check Activity before continuing."
     }
     else {
-        Complete-CurrentStep
-        $ui.Progress.Value = $ui.Progress.Maximum
-        if ($code -eq 0) {
-            $ui.StatusTitle.Text = 'Finished with no errors'
-            $ui.StatusTitle.Foreground = '#047857'
+        if ($result.Status -eq 'Stopped') { Complete-CurrentStep -As 'stopped' } else { Complete-CurrentStep }
+        if ($result.LogPath) { $state.LogFile = $result.LogPath }
+        $ui.StatusDetail.Text = [string]$result.Message
+        switch ($result.Status) {
+            'Preview' {
+                $state.PlanHash = $result.PlanHash
+                $ui.StatusTitle.Text = 'Preview ready'
+                $ui.StatusTitle.Foreground = '#1D4ED8'
+                if ($logItems.Count) { $ui.Console.ScrollIntoView($logItems[0]) }
+            }
+            'Completed' {
+                $ui.StatusTitle.Text = 'Setup complete'
+                $ui.StatusTitle.Foreground = '#047857'
+                $ui.Progress.Value = $ui.Progress.Maximum
+            }
+            'RebootRequired' { $ui.StatusTitle.Text = 'Restart required' }
+            'Attention' { $ui.StatusTitle.Text = 'Review required' }
+            'Stopped' { $ui.StatusTitle.Text = 'Stopped after step' }
+            'Failed' {
+                $ui.StatusTitle.Text = if ($preview) { 'Preview failed' } else { 'Setup failed' }
+                $ui.StatusTitle.Foreground = '#B91C1C'
+            }
         }
-        else {
-            $ui.StatusTitle.Text = "Finished with errors (exit $code)"
-            $ui.StatusTitle.Foreground = '#B45309'
-        }
-        $detail = @()
-        if ($state.WarnCount) { $detail += "$($state.WarnCount) warning(s); review the amber lines." }
-        if ($state.Reboot)    { $detail += 'Reboot required, then run Windows Update again.' }
-        if ($state.LogFile)   { $detail += "Log: $($state.LogFile)" }
-        $ui.StatusDetail.Text = if ($detail) { $detail -join '  ' } else { 'All done.' }
     }
 
-    if ($state.Launcher) { Remove-Item -LiteralPath $state.Launcher -Force -ErrorAction SilentlyContinue }
+    if (-not $preview) {
+        $previousUpdate = $state.LastRun.Updated
+        Update-LastRun
+        # If the CLI rejects changed targets before recording the run, keep the old
+        # fingerprint. A second click must not bypass the request for another scan.
+        if ($result -and $previousUpdate -ne $state.LastRun.Updated) { $state.PlanHash = $null }
+        if ($result.ReportPath) { $state.ReportPath = $result.ReportPath }
+        # Use persisted outcomes for chips. Log text alone cannot distinguish failures from warnings.
+        foreach ($item in $stepItems) {
+            $saved = $state.LastRun.Steps | Where-Object { $_.Key -eq $item.Key } | Select-Object -First 1
+            if (-not $saved -or -not $result -or $previousUpdate -eq $state.LastRun.Updated) { continue }
+            $item.State = switch ($saved.Status) {
+                'Completed' { 'done' }
+                'Failed' { 'stopped' }
+                'Pending' { 'pending' }
+                default { 'warn' }
+            }
+        }
+        if (-not $state.CloseWhenDone) { Update-DeviceInfo }
+    }
     Set-RunningUi $false
-    if ($logItems.Count) { $ui.Console.ScrollIntoView($logItems[$logItems.Count - 1]) }
+    if ($state.CloseWhenDone) { $window.Close() }
 }
 
 $timer = New-Object System.Windows.Threading.DispatcherTimer
@@ -1276,34 +1469,30 @@ $timer.Add_Tick({
 
     $ui.Elapsed.Text = $state.Clock.Elapsed.ToString('hh\:mm\:ss')
 
-    if ($runner.Proc.HasExited) {
-        if (-not $state.ExitSeen) { $runner.Proc.WaitForExit(); $state.ExitSeen = $true; return }   # flush output streams
-        if ($runner.Lines.IsEmpty) { Complete-Run }
-    }
+    # Wait for both asynchronous readers without blocking WPF on WaitForExit().
+    if ($runner.Proc.HasExited -and $runner.OutputClosed -and $runner.ErrorClosed -and $runner.Lines.IsEmpty) { Complete-Run }
 })
 
 #endregion
 
 #region ---------- Run / stop ----------
 
-function Start-Setup {
-    $info = $state.Script
+function Confirm-NewSetup {
     $steps    = @($StepDefs | Where-Object { Get-StepEnabled $_.Key })
-    $skip     = @($SkippableSteps | Where-Object { -not (Get-StepEnabled $_) })
-    $optIds   = @($optItems   | Where-Object IsChecked | ForEach-Object Id)
     $optNames = @($optItems   | Where-Object IsChecked | ForEach-Object Name)
     $bloat    = @($bloatItems | Where-Object IsChecked | ForEach-Object Name)
 
-    # Confirm
+    if (-not (Get-StepEnabled 'Bloatware')) { $bloat = @() }
+    if (-not (Get-StepEnabled 'Apps')) { $optNames = @() }
     $msg = "Run BloatBlaster on $([Environment]::MachineName)?`n`n" +
            "Steps: $(($steps | ForEach-Object Name) -join ', ')`n`n" +
            "Optional apps: $(if ($optNames) { $optNames -join ', ' } else { 'none' })`n" +
            "Bloatware to remove: $($bloat.Count) app(s)`n`n"
     if ((Get-StepEnabled 'Office') -and $ui.OfficeStatus.Text -like "$([char]0x26A0)*") { $msg += "Note: Microsoft 365 files are missing, so that step will fail.`n" }
-    if ((Get-StepEnabled 'Taskbar')) { $msg += "Note: the taskbar is cleared (Explorer restarts) and set to File Explorer, Firefox and PowerShell at the next sign-in.`n" }
+    if ((Get-StepEnabled 'Taskbar')) { $msg += "Windows will apply the taskbar policy at the next sign-in. Explorer stays open.`n" }
     $w11Ids = @($w11Items | Where-Object IsChecked | ForEach-Object Id)
     if (Get-StepEnabled 'Win11Debloat') {
-        $msg += if ($w11Ids.Count) { "Win11Debloat $($state.W11Version): $($w11Ids.Count) tweak(s). Explorer restarts during this step.`n" }
+        $msg += if ($w11Ids.Count) { "Win11Debloat will apply $($w11Ids.Count) tweak(s). Sign in again to see shell changes.`n" }
                 else { "Win11Debloat: no tweaks selected, so it will be skipped.`n" }
     }
     if (Get-StepEnabled 'McAfee') {
@@ -1320,64 +1509,114 @@ function Start-Setup {
     }
     if ((Get-StepEnabled 'SmartAppControl')) { $msg += "Note: Smart App Control will be turned off. It usually can't be turned back on without reinstalling Windows.`n" }
     $msg += "`nThis changes system settings and can take an hour or more."
-    if (-not (Confirm-Action $msg 'Run setup?' 'Question')) { return }
-
-    # Build the unattended command
-    $parts = @(
-        '& ' + (ConvertTo-PSLiteral $info.Path),
-        '-Unattended',
-        '-OptionalAppIds ' + (ConvertTo-PSArrayLiteral $optIds),
-        '-AppsToRemove '   + (ConvertTo-PSArrayLiteral $bloat),
-        '-SkipStep '       + (ConvertTo-PSArrayLiteral $skip),
-        '-MaxUpdateCycles ' + [int]$ui.UpdateCycles.SelectedItem
-    )
-    if ($ui.LogBox.Text.Trim())       { $parts += '-LogFolder '        + (ConvertTo-PSLiteral $ui.LogBox.Text.Trim()) }
-    if ($ui.AgentsBox.Text.Trim())    { $parts += '-AgentsFolder '     + (ConvertTo-PSLiteral $ui.AgentsBox.Text.Trim()) }
-    if ($ui.OfficeBox.Text.Trim())    { $parts += '-OfficeFolder '     + (ConvertTo-PSLiteral $ui.OfficeBox.Text.Trim()) }
-    if ($ui.OfficeXmlBox.Text.Trim()) { $parts += '-OfficeConfigFile ' + (ConvertTo-PSLiteral $ui.OfficeXmlBox.Text.Trim()) }
-    if (Get-StepEnabled 'Taskbar')    { $parts += '-ResetTaskbar' }
-    if ((Get-StepEnabled 'StartMenu') -and $info.SupportsStart) { $parts += '-CleanStartMenu' }
-    if ((Get-StepEnabled 'Privacy') -and $info.SupportsPrivacy) { $parts += '-SetPrivacy' }
-    if (Get-StepEnabled 'TimeZone')   { $parts += '-SetTimeZone' }
-    if (Get-StepEnabled 'Office')     { $parts += '-InstallOffice' }
-    if (Get-StepEnabled 'SmartAppControl') { $parts += '-DisableSmartAppControl' }
-    if ((Get-StepEnabled 'Win11Debloat') -and $w11Ids.Count) {
-        $parts += '-RunWin11Debloat'
-        $parts += '-Win11DebloatOptions ' + (ConvertTo-PSArrayLiteral $w11Ids)
+    if ($state.LastRun.CanResume -or $state.LastRun.CanRetry) {
+        $msg += "`n`nStarting a new setup replaces the saved run. Use Resume or Retry failed steps to continue that run."
     }
-    if (Get-StepEnabled 'McAfee')          { $parts += '-RemoveMcAfee'; if ($ui.OptMcAfeeClose.IsChecked) { $parts += '-McAfeeCloseBrowsers' } }
-    if (Get-StepEnabled 'VendorBloat')     { $parts += '-RemoveVendorBloat' }
-    if ($ui.OptVendorTool.IsChecked)       { $parts += '-InstallVendorTool' }
-    if (Get-StepEnabled 'Drivers')         { $parts += '-InstallDriverUpdates' }
-    if (Get-StepEnabled 'Bios')            { $parts += '-InstallBiosUpdate' }
+    Confirm-Action $msg 'Run setup?' 'Question'
+}
 
-    $launcher = Join-Path $env:TEMP ("BloatBlaster_GUI_{0:yyyyMMdd_HHmmss}.ps1" -f (Get-Date))
-    $body = @(
-        '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false'
-        ($parts -join ' ')
-        'exit $LASTEXITCODE'
-    ) -join "`r`n"
-    Set-Content -LiteralPath $launcher -Value $body -Encoding UTF8
-    $state.Launcher = $launcher
+function New-SetupOptions {
+    param([string]$Mode, [string]$SessionId)
+    $options = @{ Unattended = $true; SessionId = $SessionId }
+    if ($Mode -eq 'Resume' -or $Mode -eq 'RetryFailed') {
+        $options[$Mode] = $true
+        return $options
+    }
+    if ($Mode -eq 'Preview') { $options.PlanOnly = $true }
+    elseif ($state.PlanHash) { $options.PlanHash = $state.PlanHash }
 
-    # Reset run state
+    $options.SkipStep = @($SkippableSteps | Where-Object { -not (Get-StepEnabled $_) })
+    $options.OptionalAppIds = @($optItems | Where-Object IsChecked | ForEach-Object Id)
+    $options.AppsToRemove = @($bloatItems | Where-Object IsChecked | ForEach-Object Name)
+    $options.MaxUpdateCycles = [int]$ui.UpdateCycles.SelectedItem
+    $paths = @{ LogFolder = 'LogBox'; AgentsFolder = 'AgentsBox'; OfficeFolder = 'OfficeBox'; OfficeConfigFile = 'OfficeXmlBox' }
+    foreach ($key in $paths.Keys) {
+        $value = $ui[$paths[$key]].Text.Trim()
+        if ($value) { $options[$key] = $value }
+    }
+    $switches = @{
+        Taskbar = 'ResetTaskbar'; StartMenu = 'CleanStartMenu'; Privacy = 'SetPrivacy'
+        TimeZone = 'SetTimeZone'; Office = 'InstallOffice'; SmartAppControl = 'DisableSmartAppControl'
+        Win11Debloat = 'RunWin11Debloat'; McAfee = 'RemoveMcAfee'; VendorBloat = 'RemoveVendorBloat'
+        Drivers = 'InstallDriverUpdates'; Bios = 'InstallBiosUpdate'
+    }
+    foreach ($key in $switches.Keys) {
+        if (Get-StepEnabled $key) { $options[$switches[$key]] = $true }
+    }
+    if ($options.RunWin11Debloat) { $options.Win11DebloatOptions = @($w11Items | Where-Object IsChecked | ForEach-Object Id) }
+    if ($options.RemoveMcAfee -and $ui.OptMcAfeeClose.IsChecked) { $options.McAfeeCloseBrowsers = $true }
+    if ($ui.OptVendorTool.IsChecked) { $options.InstallVendorTool = $true }
+    $options
+}
+
+function Start-Setup {
+    param([ValidateSet('Setup','Preview','Resume','RetryFailed')][string]$Mode = 'Setup')
+    if ($state.Running -or -not $isAdmin -or -not $state.Script.SupportsGui) { return }
+    $savedRun = $Mode -in 'Resume','RetryFailed'
+    if ($savedRun) {
+        Update-LastRun
+        if ($Mode -eq 'Resume' -and -not $state.LastRun.CanResume) { return }
+        if ($Mode -eq 'RetryFailed' -and -not $state.LastRun.CanRetry) { return }
+        $work = @($state.LastRun.Steps | Where-Object {
+            if ($Mode -eq 'RetryFailed') { $_.Status -eq 'Failed' }
+            else { $_.Status -in 'Pending','RebootPending' -or ($_.Status -eq 'Running' -and $_.Key -notin 'Bios','Drivers') }
+        })
+        $title = if ($Mode -eq 'Resume') { 'Resume setup' } else { 'Retry failed steps' }
+        $action = if ($work.Count) { $work.Name -join ', ' } else { 'Verify the previous run after restart.' }
+        $msg = "$title on $([Environment]::MachineName)?`n`nSaved run: $($state.LastRun.Updated)`n$action`n`nThis uses the saved settings and paths. Changes on the left will be ignored."
+        if ($work.Key -contains 'Bios') { $msg += "`n`nBIOS updates require AC power and can restart the PC." }
+        if (-not (Confirm-Action $msg $title)) { return }
+    }
+    elseif ($Mode -eq 'Setup') {
+        if (-not (Confirm-NewSetup)) { return }
+    }
+
+    $session = [guid]::NewGuid().ToString('D')
+    $options = New-SetupOptions -Mode $Mode -SessionId $session
+    $request = @{ Path = $state.Script.Path; Options = $options } | ConvertTo-Json -Depth 5 -Compress
+    $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($request))
+    $state.SessionId = $session
+    $state.StopPath = [IO.Path]::Combine([IO.Path]::GetTempPath(), "BloatBlaster_Stop_$session.request")
+    $state.Mode = $Mode
+    $state.Result = $null
+    $state.DuplicateResult = $false
+    $state.StopRequested = $false
+    $state.CloseWhenDone = $false
+    $state.Current = $null
+    $state.DoneCount = 0
+    $state.WarnCount = 0
+    $state.LastBlank = $false
+    if ($Mode -ne 'Preview') { $state.LogFile = $null }
     $logItems.Clear()
-    $state.ExitSeen = $false; $state.Stopped = $false; $state.Current = $null
-    $state.DoneCount = 0; $state.WarnCount = 0; $state.Reboot = $false; $state.LogFile = $null
-    Reset-StepChips
+    if ($savedRun) {
+        $stepItems.Clear()
+        foreach ($s in $work) {
+            $stepItems.Add((New-Object BloatBlasterGui.StepItem -Property @{ Key = $s.Key; Name = $s.Name }))
+        }
+        $ui.Progress.Maximum = [Math]::Max(1, $stepItems.Count)
+        $ui.Progress.Value = 0
+    }
+    else { Reset-StepChips }
     $ui.StatusTitle.Foreground = '#111827'
-    $ui.StatusTitle.Text  = 'Starting...'
-    $ui.StatusDetail.Text = "Step 0 of $($stepItems.Count)"
+    $ui.StatusTitle.Text = if ($Mode -eq 'Preview') { 'Scanning device...' } else { 'Starting setup...' }
+    $ui.StatusDetail.Text = if ($savedRun) { 'Using the settings from the saved run.' } elseif ($Mode -eq 'Preview') { 'Read-only preview of the selected steps.' } else { "Step 0 of $($stepItems.Count)" }
+    $ui.OutputTab.Header = if ($Mode -eq 'Preview') { 'Preview' } else { 'Activity' }
+    $ui.ResultsTabs.SelectedItem = $ui.OutputTab
+    $ui.Progress.IsIndeterminate = $Mode -eq 'Preview'
     Set-RunningUi $true
 
     $runner = New-Object BloatBlasterGui.Runner
     $state.Runner = $runner
     try {
-        $runner.Start($psExe, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$launcher`"", (Split-Path -Parent $info.Path))
+        $runner.Start($psExe, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$launcherPath`" -Payload $payload", (Split-Path -Parent $state.Script.Path))
     }
     catch {
+        $ui.Progress.IsIndeterminate = $false
+        $ui.StatusTitle.Text = 'Could not start'
+        $ui.StatusTitle.Foreground = '#B91C1C'
+        $ui.StatusDetail.Text = $_.Exception.Message
+        $state.Runner = $null
         Set-RunningUi $false
-        [void][System.Windows.MessageBox]::Show($window, "Couldn't start the script: $($_.Exception.Message)", 'BloatBlaster', 'OK', 'Error')
         return
     }
     $state.Clock.Restart()
@@ -1385,16 +1624,28 @@ function Start-Setup {
 }
 
 function Stop-Setup {
-    param([switch]$NoConfirm)
-    if (-not $state.Running) { return $true }
-    if (-not $NoConfirm) {
-        $ok = Confirm-Action "Stop setup now?`n`nStopping in the middle of Windows Update or an install can leave it half-finished. You can run setup again afterwards." 'Stop setup?' 'Warning'
-        if (-not $ok) { return $false }
+    param([switch]$Closing)
+    if (-not $state.Running) { return }
+    if ($state.StopRequested) {
+        if ($Closing) { $state.CloseWhenDone = $true }
+        return
     }
-    $state.Stopped = $true
-    $ui.StatusTitle.Text = 'Stopping...'
-    try { $state.Runner.KillTree() } catch { }
-    return $true
+    $msg = "Finish the current step, then stop setup? Running installers and firmware updates will be allowed to finish."
+    if ($Closing) { $msg += "`n`nThis window will close when the setup process exits." }
+    if (-not (Confirm-Action $msg 'Stop after step?' 'Warning')) { return }
+    # A completion can arrive while the modal confirmation dialog is open.
+    if (-not $state.Running) { return }
+    try {
+        $file = [IO.File]::Open($state.StopPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        $file.Dispose()
+        $state.StopRequested = $true
+        $state.CloseWhenDone = [bool]$Closing
+        $ui.StopBtn.IsEnabled = $false
+        $ui.StatusTitle.Text = 'Stopping after the current step...'
+    }
+    catch {
+        $ui.StatusDetail.Text = "Could not send stop request. Setup is still running. $($_.Exception.Message)"
+    }
 }
 
 #endregion
@@ -1402,16 +1653,30 @@ function Stop-Setup {
 #region ---------- Events ----------
 
 $ui.RunBtn.Add_Click({ Start-Setup })
-$ui.StopBtn.Add_Click({ [void](Stop-Setup) })
+$ui.PreviewBtn.Add_Click({ Start-Setup -Mode Preview })
+$ui.ResumeBtn.Add_Click({ Start-Setup -Mode Resume })
+$ui.RetryBtn.Add_Click({ Start-Setup -Mode RetryFailed })
+$ui.RefreshDevice.Add_Click({ Update-DeviceInfo })
+$ui.Warranty.Add_Click({
+    try { Start-Process -FilePath $ui.Warranty.Tag -ErrorAction Stop }
+    catch { [void][System.Windows.MessageBox]::Show($window, $_.Exception.Message, 'Warranty', 'OK', 'Warning') }
+})
+$ui.StopBtn.Add_Click({ Stop-Setup })
 
 $window.Add_Closing({
     param($s, $e)
     if ($state.Running) {
-        if (-not (Stop-Setup)) { $e.Cancel = $true; return }
-        $state.Runner.Proc.WaitForExit(10000) | Out-Null
+        $e.Cancel = $true
+        if ($state.Mode -eq 'Preview') {
+            $state.CloseWhenDone = $true
+            $ui.StatusTitle.Text = 'Closing after scan...'
+        }
+        else { Stop-Setup -Closing }
+        return
     }
     $timer.Stop()
-    if ($state.Launcher) { Remove-Item -LiteralPath $state.Launcher -Force -ErrorAction SilentlyContinue }
+    $deviceTimer.Stop()
+    if ($state.Scan) { $state.Scan.Worker.Dispose() }
 })
 
 # Any step checkbox
@@ -1453,7 +1718,7 @@ $ui.StepsAll.Add_Click({
 $ui.StepsNone.Add_Click({ foreach ($b in $stepBoxes) { $ui[$b].IsChecked = $false }; $ui.OptVendorTool.IsChecked = $false; Update-McAfeeOption; Update-StepSelection })
 
 # Checklist clicks bubble up from the item checkboxes
-$listClick = [System.Windows.RoutedEventHandler]{ Update-Summary }
+$listClick = [System.Windows.RoutedEventHandler]{ Update-StepSelection }
 $ui.OptList.AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent, $listClick)
 $ui.BloatList.AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent, $listClick)
 
@@ -1462,14 +1727,14 @@ $ui.BloatAll.Add_Click({  foreach ($i in $bloatItems) { $i.IsChecked = $true }; 
 $ui.BloatNone.Add_Click({ foreach ($i in $bloatItems) { $i.IsChecked = $false }; Update-Summary })
 
 $ui.W11List.AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent, $listClick)
-$ui.W11All.Add_Click({  foreach ($i in $w11Items) { $i.IsChecked = $true };  Update-Summary })
-$ui.W11None.Add_Click({ foreach ($i in $w11Items) { $i.IsChecked = $false }; Update-Summary })
+$ui.W11All.Add_Click({  foreach ($i in $w11Items) { $i.IsChecked = $true };  Update-StepSelection })
+$ui.W11None.Add_Click({ foreach ($i in $w11Items) { $i.IsChecked = $false }; Update-StepSelection })
 $ui.W11Defaults.Add_Click({
     foreach ($i in $w11Items) {
         $def = $state.Script.W11Catalog | Where-Object { $_.Id -eq $i.Id } | Select-Object -First 1
         $i.IsChecked = [bool]$def.Default
     }
-    Update-Summary
+    Update-StepSelection
 })
 
 # Search filter for optional apps
@@ -1478,6 +1743,7 @@ $ui.OptSearch.Add_TextChanged({
     $q = $ui.OptSearch.Text.Trim()
     $ui.OptSearchHint.Visibility = if ($q) { 'Hidden' } else { 'Visible' }
     if ($q) {
+        $q = [WildcardPattern]::Escape($q)
         $optView.Filter = [Predicate[object]]{ param($o) $o.Name -like "*$q*" -or $o.Id -like "*$q*" }.GetNewClosure()
     }
     else { $optView.Filter = $null }
@@ -1497,8 +1763,19 @@ $ui.OfficeXmlBrowse.Add_Click({
     if ($f) { $ui.OfficeBox.Text = Split-Path -Parent $f; $ui.OfficeXmlBox.Text = Split-Path -Leaf $f }
 })
 foreach ($tb in 'AgentsBox', 'OfficeBox', 'OfficeXmlBox') { $ui[$tb].Add_TextChanged({ Update-PathStatus }) }
+$ui.AgentsBox.Add_TextChanged({ Update-StepSelection })
 
 # Footer
+$ui.OpenReport.Add_Click({
+    try {
+        $path = $state.ReportPath
+        if (-not $path -or [IO.Path]::GetExtension($path) -notin '.html','.htm' -or -not [IO.File]::Exists($path)) {
+            throw 'The saved HTML report could not be found.'
+        }
+        Start-Process -FilePath $path -ErrorAction Stop
+    }
+    catch { [void][System.Windows.MessageBox]::Show($window, $_.Exception.Message, 'Open report', 'OK', 'Warning') }
+})
 $ui.OpenLogs.Add_Click({
     if ($state.LogFile -and (Test-Path -LiteralPath $state.LogFile)) { Start-Process notepad.exe -ArgumentList "`"$($state.LogFile)`""; return }
     $dir = $ui.LogBox.Text.Trim()
@@ -1516,7 +1793,9 @@ $ui.CopyOutput.Add_Click({
 try {
     if (-not $ScriptPath) { $ScriptPath = Find-BloatBlasterScript }
     Import-ScriptInfo $ScriptPath
+    Update-LastRun
     if ($env:BLOATBLASTER_GUI_NOSHOW) { return }   # used by tests to load the window without showing it
+    Update-DeviceInfo
     [void]$window.ShowDialog()
 }
 catch {

@@ -5,9 +5,10 @@
     BloatBlaster (MSP) - new PC setup.
 
 .DESCRIPTION
-    Verifies/repairs WinGet, runs Windows Update, removes bloatware, installs standard and
-    optional apps, applies power / startup / taskbar / time zone settings, runs Disk Cleanup,
-    creates a restore point, installs management agents and (optionally) Microsoft 365.
+    Builds a read-only plan, runs selected setup steps with checkpoints, and writes
+    a JSON and HTML delivery report. Use -Resume after a reboot or safe stop and
+    -RetryFailed to retry failed steps only. Both use the latest run on this machine
+    under this technician's Windows account.
 
     All questions are asked up front, so the rest of the run is unattended.
 
@@ -25,6 +26,12 @@
 .EXAMPLE
     .\BloatBlaster.ps1 -Unattended -OptionalAppIds 7zip.7zip, Zoom.Zoom -SetTimeZone -SkipStep DiskCleanup
     No questions; options come from parameters. This is how GUI\BloatBlaster_GUI.cmd runs it.
+.EXAMPLE
+    .\BloatBlaster.ps1 -PlanOnly -RemoveVendorBloat
+.EXAMPLE
+    .\BloatBlaster.ps1 -Resume
+.EXAMPLE
+    .\BloatBlaster.ps1 -RetryFailed
 #>
 [CmdletBinding()]
 param (
@@ -32,7 +39,6 @@ param (
     [string[]]$AppsToRemove = @(
         '4DF9E0F8.Netflix',
         '5319275A.WhatsAppDesktop',
-        '5A894077.McAfeeSecurity',
         '7EE7776C.LinkedInforWindows',
         'Amazon.com.Amazon',
         'AmazonVideo.PrimeVideo',
@@ -77,7 +83,12 @@ param (
 
     # ----- Unattended mode (used by BloatBlaster_GUI.ps1) -----
     # Skips the up-front questions and uses the switches below instead.
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$PlanHash,
     [switch]$Unattended,
+    [switch]$PlanOnly,
+    [switch]$Resume,
+    [switch]$RetryFailed,
+    [guid]$SessionId = [guid]::NewGuid(),
 
     # winget IDs from the optional software list to install (unattended only)
     [string[]]$OptionalAppIds = @(),
@@ -147,7 +158,17 @@ param (
     [string[]]$SkipStep = @()
 )
 
+. (Join-Path $PSScriptRoot 'Lib\RunState.ps1')
+. (Join-Path $PSScriptRoot 'Lib\Policy.ps1')
+. (Join-Path $PSScriptRoot 'Lib\Delivery.ps1')
+. (Join-Path $PSScriptRoot 'Lib\Preview.ps1')
+. (Join-Path $PSScriptRoot 'Lib\Workflow.ps1')
 $script:ExitCode       = 0
+$script:ActiveStep     = $null
+$script:SetupRoot      = $PSScriptRoot
+$script:CancelPath     = Join-Path ([IO.Path]::GetTempPath()) "BloatBlaster_Stop_$SessionId.request"
+$script:UpdateInFlight = $false
+$script:AgentPlan      = @()
 $script:RebootRequired = $false
 $script:McAfeeWpsUninstaller = $null
 $script:WinGetPath     = $null
@@ -160,7 +181,7 @@ $WINGET_NO_UPGRADE        = -1978335189   # 0x8A15002B
 #region ---------- Software lists ----------
 
 $RequiredApps = @(
-    @{ Name = 'Google Chrome';           Id = 'Google.Chrome'; Force = $true }   # --force works around frequent hash mismatches
+    @{ Name = 'Google Chrome';           Id = 'Google.Chrome' }
     @{ Name = 'Mozilla Firefox';         Id = 'Mozilla.Firefox' }
     @{ Name = 'Adobe Acrobat Reader DC'; Id = 'Adobe.Acrobat.Reader.64-bit' }
 )
@@ -273,6 +294,7 @@ function Write-Section {
 # Logs a warning and marks the run as failed
 function Set-Failure {
     param([string]$Message)
+    if ($script:ActiveStep) { $script:ActiveStep.Message = $Message }
     Write-Warning $Message
     $script:ExitCode = 1
 }
@@ -303,7 +325,7 @@ function Set-RegistryValue {
 
 # Stops the script if it isn't running in a supported context
 function Assert-SupportedContext {
-    if (-not [Environment]::Is64BitProcess) {
+    if (-not [Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -ne 'Desktop') {
         Write-Error 'Run this script in 64-bit Windows PowerShell 5.1.'
         exit 1
     }
@@ -449,9 +471,17 @@ function Initialize-WinGet {
 }
 
 function Test-WingetInstalled {
-    param([string]$PackageId)
-    $null = Invoke-WinGet -Arguments @('list', '--id', $PackageId, '--exact', '--accept-source-agreements', '--disable-interactivity')
-    return ($LASTEXITCODE -eq 0)
+    param([string]$PackageId, [switch]$Record, [string]$Name)
+    $inventory = @(Invoke-WinGet -Arguments @('list', '--id', $PackageId, '--exact', '--source','winget','--accept-source-agreements', '--disable-interactivity'))
+    $found = ($LASTEXITCODE -eq 0)
+    if ($found -and $Record) {
+        $evidence = $inventory | Where-Object { $_ -match [regex]::Escape($PackageId) } | Select-Object -Last 1
+        $version = Get-BBInstalledVersion -Id $PackageId -Name $Name
+        if ($version) { Add-BBDetail "Installed: $Name $version" }
+        elseif ($evidence) { Add-BBDetail ("Installed: " + ([string]$evidence).Trim()) }
+        else { Add-BBDetail "Installed: $PackageId (version unavailable)" }
+    }
+    $found
 }
 
 function Install-WingetPackage {
@@ -492,7 +522,7 @@ function Install-Application {
     Write-Section 'Application installs (winget)'
 
     if (-not $script:WinGetPath) {
-        Write-Warning 'WinGet is not available. Skipping application installs and upgrades.'
+        Set-Failure 'WinGet is not available. Verify WinGet before installing applications.'
         return
     }
 
@@ -508,7 +538,12 @@ function Install-Application {
         Write-Host 'Application updates complete.' -ForegroundColor Green
     }
     else {
-        Write-Warning "winget upgrade returned exit code $LASTEXITCODE (one or more upgrades failed)."
+        Set-Failure "winget upgrade returned exit code $LASTEXITCODE (one or more upgrades failed)."
+    }
+    foreach ($app in @($Required) + @($Optional)) {
+        if ($app -and -not (Test-WingetInstalled -PackageId $app.Id -Record -Name $app.Name)) {
+            Set-Failure "Could not confirm installation of $($app.Name)."
+        }
     }
 }
 
@@ -530,13 +565,17 @@ function Invoke-WindowsUpdate {
     $session.ClientApplicationID = 'BloatBlaster'
     $searcher = $session.CreateUpdateSearcher()
     $upToDate = $false
-
+    $interactive = @()
     for ($cycle = 1; $cycle -le $MaxCycles; $cycle++) {
         Write-Host "`n--- Update cycle $cycle of $MaxCycles ---"
         Write-Host 'Searching for updates...'
 
         try {
             $result = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+            if ($result.ResultCode -and $result.ResultCode -ne 2) {
+                Set-Failure "Windows Update search returned $($result.ResultCode). Inventory may be incomplete."
+                return
+            }
         }
         catch {
             Set-Failure "Unable to query Windows Update: $($_.Exception.Message)"
@@ -545,8 +584,10 @@ function Invoke-WindowsUpdate {
 
         # Build the list of updates that can install unattended
         $toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+        $interactive = @()
         foreach ($update in $result.Updates) {
             if ($update.InstallationBehavior.CanRequestUserInput) {
+                $interactive += [string]$update.Title
                 Write-Host "  Skipping (needs user input): $($update.Title)" -ForegroundColor Yellow
                 continue
             }
@@ -572,6 +613,7 @@ function Invoke-WindowsUpdate {
             if ($update.IsDownloaded) { [void]$ready.Add($update) }
         }
         if ($ready.Count -eq 0) { Set-Failure 'No updates downloaded successfully.'; return }
+        if ($ready.Count -lt $toInstall.Count) { Write-Warning 'Some downloads are incomplete. Check Windows Update after setup.' }
 
         Write-Host "Installing $($ready.Count) update(s)..."
         try {
@@ -587,22 +629,32 @@ function Invoke-WindowsUpdate {
         # 2 = Succeeded, 3 = Succeeded with errors, 4 = Failed, 5 = Aborted
         switch ($install.ResultCode) {
             2       { Write-Host 'Updates installed successfully.' -ForegroundColor Green }
-            3       { Write-Warning 'Updates installed with some errors.' }
+            3       { Set-Failure 'Windows Update completed with one or more installation errors.' }
             default { Set-Failure "Update installation result code: $($install.ResultCode)" }
+        }
+        for ($i=0; $i -lt $ready.Count; $i++) {
+            $detail = $install.GetUpdateResult($i)
+            $title = $ready.Item($i).Title
+            Add-BBDetail "$title (result $($detail.ResultCode))"
+            if ($detail.ResultCode -ne 2) { Set-Failure "Update needs review: $title (HRESULT $($detail.HResult))" }
         }
 
         if ($install.RebootRequired) {
             $script:RebootRequired = $true
-            Write-Warning 'A reboot is required before more updates can install. Continuing setup; run this again after rebooting to finish updates.'
+            Write-Warning 'A reboot is required. Restart and resume to check Windows Update again.'
             return
         }
     }
 
-    if ($upToDate) {
-        Write-Host 'Windows Update is current.' -ForegroundColor Green
+    if ($interactive.Count) {
+        foreach ($title in $interactive) { Write-Warning "Manual update required: $title" }
     }
-    else {
-        Write-Warning "Stopped after $MaxCycles update cycles. Run Windows Update again after rebooting."
+    if ($upToDate -and -not $interactive.Count) {
+        Write-Host 'Windows Update is current.' -ForegroundColor Green
+        Add-BBDetail 'No outstanding updates in the software scan.'
+    }
+    elseif (-not $upToDate) {
+        Write-Warning "Stopped after $MaxCycles update cycles. Check Windows Update again."
     }
 }
 
@@ -623,6 +675,10 @@ function Remove-Bloatware {
     $targets = foreach ($name in $Apps) {
         $name = $name.Trim()
         if (-not $name) { continue }
+        if ($name -match 'McAfee') {
+            Write-Warning "Use the dedicated McAfee option to remove $name."
+            continue
+        }
         if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]+$') {
             Set-Failure "Rejected invalid package name: $name"
             continue
@@ -633,7 +689,7 @@ function Remove-Bloatware {
 
     # Enumerate once (Get-AppxProvisionedPackage is slow)
     try {
-        $installedAll   = @(Get-AppxPackage -AllUsers -PackageTypeFilter Main, Bundle -ErrorAction Stop)
+        $installedAll   = @(Get-AppxPackage -AllUsers -PackageTypeFilter Main, Bundle, Framework -ErrorAction Stop)
         $provisionedAll = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
     }
     catch {
@@ -641,6 +697,7 @@ function Remove-Bloatware {
         return
     }
 
+    Assert-BBPackagePlan -Targets $targets -Installed $installedAll -Provisioned $provisionedAll
     $results   = New-Object System.Collections.Generic.List[object]
     $attempted = New-Object System.Collections.Generic.List[string]
 
@@ -648,6 +705,10 @@ function Remove-Bloatware {
         $installed   = @($installedAll   | Where-Object { $_.Name -eq $name })
         $provisioned = @($provisionedAll | Where-Object { $_.DisplayName -eq $name })
 
+        if ($installed | Where-Object { $_.IsFramework -or $_.NonRemovable }) {
+            $results.Add([pscustomobject]@{ App = $name; Status = 'Protected - kept' })
+            continue
+        }
         if ($installed.Count -eq 0 -and $provisioned.Count -eq 0) {
             $results.Add([pscustomobject]@{ App = $name; Status = 'Not present' })
             continue
@@ -699,7 +760,7 @@ function Remove-Bloatware {
     # Verify once for everything that was removed without errors
     if ($attempted.Count -gt 0) {
         try {
-            $installedNow   = @(Get-AppxPackage -AllUsers -PackageTypeFilter Main, Bundle -ErrorAction Stop)
+            $installedNow   = @(Get-AppxPackage -AllUsers -PackageTypeFilter Main, Bundle, Framework -ErrorAction Stop)
             $provisionedNow = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
 
             foreach ($name in $attempted) {
@@ -710,6 +771,7 @@ function Remove-Bloatware {
                 elseif ($installedNow | Where-Object { $_.Name -eq $name }) {
                     # Removal for other profiles can stay pending until they sign in or the PC reboots
                     $results.Add([pscustomobject]@{ App = $name; Status = 'Removed - pending for some users until reboot/sign-in' })
+                    Write-Warning "$name still appears in installed packages. Check after sign-in."
                 }
                 else {
                     $results.Add([pscustomobject]@{ App = $name; Status = 'Removed and verified' })
@@ -717,7 +779,7 @@ function Remove-Bloatware {
             }
         }
         catch {
-            Write-Warning "Could not verify removals: $($_.Exception.Message)"
+            Set-Failure "Could not verify removals: $($_.Exception.Message)"
             foreach ($name in $attempted) { $results.Add([pscustomobject]@{ App = $name; Status = 'Removed (not verified)' }) }
         }
     }
@@ -725,6 +787,7 @@ function Remove-Bloatware {
     Remove-DropboxPromotion
     Remove-StartMenuPromo
 
+    foreach ($row in $results) { Add-BBDetail "$($row.App) - $($row.Status)" }
     Write-Host "`nApplication removal summary" -ForegroundColor Cyan
     $results | Sort-Object App | Format-Table -AutoSize | Out-Host
     Write-Host 'Shared Gaming Services, Widgets/Web Experience, Office Copilot, Dropbox sync data and browser profiles are preserved.'
@@ -754,6 +817,7 @@ function Remove-DropboxPromotion {
                     Write-Host "  Found: $($entry.DisplayName)"
                     # Only run a recognized MSI uninstall or a Dropbox-signed OEM uninstaller.
                     # Never run arbitrary uninstall commands from the registry.
+                    if ($entry.Publisher -notmatch '^Dropbox(?:,? Inc\.?)?$') { throw 'Unexpected publisher for Dropbox promotion.' }
                     if ($entry.WindowsInstaller -eq 1 -and $entry.PSChildName -match '^\{[0-9A-Fa-f-]{36}\}$') {
                         $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @('/x', $entry.PSChildName, '/qn', '/norestart') -Wait -PassThru -ErrorAction Stop
                         if ($process.ExitCode -notin @(0, 1605, 1614, 3010)) { throw "MSI exit code $($process.ExitCode)" }
@@ -858,11 +922,9 @@ function Remove-StartMenuPromo {
     foreach ($root in $Roots) {
         if (-not [IO.Directory]::Exists($root)) { continue }
         # (-Include is ignored with -LiteralPath in PS 5.1, so filter the extension here)
-        $files = @(Get-ChildItem -LiteralPath $root -Recurse -Force -File -ErrorAction SilentlyContinue |
-                   Where-Object { $_.Extension -in '.lnk', '.url', '.website' })
+        $files = @(Get-BBPromoFiles @($root) $Patterns)
         foreach ($file in $files) {
-            $hit = $Patterns | Where-Object { $file.BaseName -match $_ } | Select-Object -First 1
-            if (-not $hit) { continue }
+            if (-not ($script:PackagePlan | Where-Object { $_.Target -eq $file.FullName })) { continue }
             try {
                 Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
                 $removed++
@@ -967,13 +1029,8 @@ function Disable-StartupApp {
 
     $approvedRoot = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved'
 
-    $targets = @(
-        @{ Name = 'Teams';          Pattern = 'ms-?teams|com\.squirrel\.Teams|\\Teams\\' }
-        @{ Name = 'Microsoft Edge'; Pattern = 'MicrosoftEdgeAutoLaunch|msedge\.exe' }
-        @{ Name = 'OneDrive';       Pattern = 'OneDrive' }
-        @{ Name = 'Webex';          Pattern = 'webex' }
-        @{ Name = 'Copilot';        Pattern = 'copilot' }
-    )
+    # Match the startup executable, never arbitrary arguments such as a OneDrive output path.
+    $targets = Get-BBStartupRules
 
     $runSources = @(
         @{ Run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run';             Approved = "HKCU:\$approvedRoot\Run" }
@@ -998,7 +1055,7 @@ function Disable-StartupApp {
             foreach ($name in $key.GetValueNames()) {
                 if (-not $name) { continue }
                 $value = [string]$key.GetValue($name)
-                if ($name -match $target.Pattern -or $value -match $target.Pattern) {
+                if (Test-BBStartupMatch -Target $target -Name $name -CommandLine $value) {
                     try {
                         Disable-StartupEntry -ApprovedKey $src.Approved -Name $name
                         Write-Host "    Disabled: $name ($($src.Run))" -ForegroundColor Green
@@ -1016,7 +1073,7 @@ function Disable-StartupApp {
             if (-not $src.Folder -or -not (Test-Path $src.Folder)) { continue }
 
             Get-ChildItem -Path $src.Folder -Filter *.lnk -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match $target.Pattern } |
+                Where-Object { $_.BaseName -in $target.Shortcuts } |
                 ForEach-Object {
                     try {
                         Disable-StartupEntry -ApprovedKey $src.Approved -Name $_.Name
@@ -1034,29 +1091,19 @@ function Disable-StartupApp {
 
     # New Teams starts via an app startup task, not a Run key (State 1 = disabled by user)
     Write-Host "`n  Teams / Copilot / Edge policies" -ForegroundColor Yellow
-    $settings = @(
-        @{ Path = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\MSTeams_8wekyb3d8bbwe\TeamsTfwStartupTask'; Name = 'State'; Value = 1 }
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Office\16.0\common\officeupdate'; Name = 'preventteamsinstall';   Value = 1 }
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot';          Name = 'TurnOffWindowsCopilot'; Value = 1 }
-        @{ Path = 'HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot';          Name = 'TurnOffWindowsCopilot'; Value = 1 }
-        @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'ShowCopilotButton';     Value = 0 }
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge';                            Name = 'CopilotPageContext';    Value = 0 }
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge';                            Name = 'HubsSidebarEnabled';    Value = 0 }
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge';                            Name = 'BackgroundModeEnabled'; Value = 0 }
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge';                            Name = 'StartupBoostEnabled';   Value = 0 }
-    )
+    $settings = @(Get-BBStartupPolicies)
 
     foreach ($s in $settings) {
         try {
-            Set-RegistryValue -Path $s.Path -Name $s.Name -Value $s.Value
+            Set-RegistryValue -Path $s.Path -Name $s.Name -Value $s.Value -ErrorAction Stop
             Write-Host "    $($s.Name) = $($s.Value)" -ForegroundColor Green
         }
         catch {
-            Write-Warning "    Could not set $($s.Path)\$($s.Name): $($_.Exception.Message)"
+            Set-Failure "    Could not set $($s.Path)\$($s.Name): $($_.Exception.Message)"
         }
     }
 
-    Write-Host "`nStartup apps disabled." -ForegroundColor Green
+    Write-Host 'Startup configuration finished.'
 }
 
 #endregion
@@ -1154,23 +1201,40 @@ function Add-GpoExtensionName {
 # Bumps the user half of the local GPO version and registers the registry extension, so
 # Windows re-reads User\Registry.pol at the next sign-in or refresh
 function Update-LocalGpoIni {
-    param([string]$Root)
-    $ini   = Join-Path $Root 'gpt.ini'
-    $lines = @(if ([IO.File]::Exists($ini)) { [IO.File]::ReadAllLines($ini) })
-    $version = [uint32]0; $ext = ''
-    foreach ($l in $lines) {
-        if ($l -match '^\s*Version\s*=\s*(\d+)\s*$') { $version = [uint32]$Matches[1] }
-        if ($l -match '^\s*gPCUserExtensionNames\s*=\s*(.*?)\s*$') { $ext = $Matches[1] }
+    param([string]$Root, [string]$Destination)
+    $ini = Join-Path $Root 'gpt.ini'
+    $source = @()
+    $encoding = [Text.UTF8Encoding]::new($false)
+    if ([IO.File]::Exists($ini)) {
+        $reader = [IO.StreamReader]::new($ini,[Text.UTF8Encoding]::new($false,$true),$true)
+        try {
+            $content = $reader.ReadToEnd()
+            $encoding = $reader.CurrentEncoding
+            $source = @($content.TrimEnd([char[]]"`r`n") -split '\r?\n')
+        } finally { $reader.Dispose() }
     }
-    $user    = ((($version -shr 16) + 1) -band 0xFFFF)
+    $version = [uint32]0
+    $ext = ''
+    $at = -1
+    $general = $false
+    $lines = [Collections.Generic.List[string]]::new()
+    foreach ($line in $source) {
+        if ($line -match '^\s*\[') {
+            $general = $line -match '^\s*\[General\]\s*$'
+            if ($general) { $at = $lines.Count }
+        }
+        if ($general -and $line -match '^\s*Version\s*=\s*(.*?)\s*$') { $version = [uint32]$Matches[1]; continue }
+        if ($general -and $line -match '^\s*gPCUserExtensionNames\s*=\s*(.*?)\s*$') { $ext = $Matches[1]; continue }
+        $lines.Add($line)
+    }
+    if ($at -lt 0) { $lines.Insert(0,'[General]'); $at=0 }
+    $user = (($version -shr 16) + 1) -band 0xFFFF
     $machine = $version -band 0xFFFF
     $ext = Add-GpoExtensionName -Current $ext -Cse '{35378EAC-683F-11D2-A89A-00C04FBBCFA2}' -Tool '{D02B1F73-3407-48AE-BA88-E8213C6761F1}'
-
-    $out = @($lines | Where-Object { $_ -notmatch '^\s*(Version|gPCUserExtensionNames)\s*=' })
-    $at  = [array]::FindIndex([string[]]$out, [Predicate[string]]{ param($x) $x -match '^\s*\[General\]\s*$' })
-    $new = @("gPCUserExtensionNames=$ext", "Version=$($user * 65536 + $machine)")
-    $out = if ($at -ge 0) { @($out[0..$at]) + $new + @($out | Select-Object -Skip ($at + 1)) } else { @('[General]') + $new + $out }
-    [IO.File]::WriteAllLines($ini, [string[]]$out, [Text.Encoding]::ASCII)
+    $lines.Insert($at+1,"gPCUserExtensionNames=$ext")
+    $lines.Insert($at+2,"Version=$($user * 65536 + $machine)")
+    if (-not $Destination) { $Destination = $ini }
+    [IO.File]::WriteAllLines($Destination,$lines.ToArray(),$encoding)
 }
 
 # Sets DWORD values (Key is relative to HKCU) for every account through local Group Policy, and
@@ -1183,13 +1247,19 @@ function Set-AllUsersSetting {
     )
     $polPath = Join-Path $GpoRoot 'User\Registry.pol'
     $entries = @(Read-RegistryPol $polPath)
+    $changed = $false
     foreach ($s in $Settings) {
+        $existing = @($entries | Where-Object { $_.Key -eq $s.Key -and ($_.Name -eq $s.Name -or $_.Name -eq "**del.$($s.Name)") })
+        if ($existing.Count -eq 1 -and $existing[0].Name -eq $s.Name -and $existing[0].Type -eq 4 -and
+            $existing[0].Data.Length -eq 4 -and [BitConverter]::ToUInt32($existing[0].Data,0) -eq $s.Value) { continue }
+        $changed = $true
         # Replace any earlier entry for the same value, including a "delete this value" entry
         $entries = @($entries | Where-Object { -not ($_.Key -eq $s.Key -and ($_.Name -eq $s.Name -or $_.Name -eq "**del.$($s.Name)")) })
         $entries += [pscustomobject]@{ Key = $s.Key; Name = $s.Name; Type = 4; Data = [BitConverter]::GetBytes([uint32]$s.Value) }
     }
-    Write-RegistryPol -Path $polPath -Entries $entries
-    Update-LocalGpoIni -Root $GpoRoot
+    if ($changed -or -not (Test-BBPolicyIni -Path (Join-Path $GpoRoot 'gpt.ini'))) {
+        Save-BBPolicyPair -GpoRoot $GpoRoot -Entries $entries
+    }
     foreach ($s in $Settings) {
         Set-RegistryValue -Path "$CurrentUserRoot\$($s.Key)" -Name $s.Name -Value $s.Value -ErrorAction Stop
     }
@@ -1207,10 +1277,7 @@ function Set-StartMenuCleanup {
     )
 
     Write-Section 'Start menu'
-    $settings = @(
-        @{ Label = 'Recent files in Start, File Explorer and Jump Lists'; Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackDocs'; Value = 0 }
-        @{ Label = "'Show mobile device in Start'";                       Key = 'Software\Microsoft\Windows\CurrentVersion\Start\Companions\Microsoft.YourPhone_8wekyb3d8bbwe'; Name = 'IsEnabled'; Value = 0 }
-    )
+    $settings = @(Get-BBStartPolicies)
     try {
         Set-AllUsersSetting -Settings $settings -GpoRoot $GpoRoot -CurrentUserRoot $CurrentUserRoot
         foreach ($s in $settings) { Write-Host "  $($s.Label): off" -ForegroundColor Green }
@@ -1235,26 +1302,7 @@ function Set-PrivacySetting {
     )
 
     Write-Section 'Privacy settings'
-    $pol = 'Software\Policies\Microsoft'
-    $cvp = 'Software\Microsoft\Windows\CurrentVersion\Policies'
-    $cdm = 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
-    $rows = @(
-        @{ Group = 'Recommendations & offers'; Label = 'Personalized offers';                    Scope = 'User';    Key = "$pol\Windows\CloudContent";  Name = 'DisableTailoredExperiencesWithDiagnosticData'; Value = 1 }
-        @{ Group = 'Recommendations & offers'; Label = 'Let websites access my language list';   Scope = 'User';    Key = 'Control Panel\International\User Profile'; Name = 'HttpAcceptLanguageOptOut'; Value = 1 }
-        @{ Group = 'Recommendations & offers'; Label = 'Improve Start and search results';       Scope = 'User';    Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackProgs'; Value = 0 }
-        @{ Group = 'Recommendations & offers'; Label = 'Recommendations and offers in Settings'; Scope = 'Machine'; Key = "$cvp\Explorer";               Name = 'AllowOnlineTips'; Value = 0 }
-        @{ Group = 'Recommendations & offers'; Label = 'Recommendations and offers in Settings'; Scope = 'User';    Key = $cdm; Name = 'SubscribedContent-338393Enabled'; Value = 0 }
-        @{ Group = 'Recommendations & offers'; Label = 'Recommendations and offers in Settings'; Scope = 'User';    Key = $cdm; Name = 'SubscribedContent-353694Enabled'; Value = 0 }
-        @{ Group = 'Recommendations & offers'; Label = 'Recommendations and offers in Settings'; Scope = 'User';    Key = $cdm; Name = 'SubscribedContent-353696Enabled'; Value = 0 }
-        @{ Group = 'Recommendations & offers'; Label = 'Advertising ID';                         Scope = 'Machine'; Key = "$pol\Windows\AdvertisingInfo"; Name = 'DisabledByGroupPolicy'; Value = 1 }
-        @{ Group = 'Inking & typing personalization'; Label = 'Custom inking and typing dictionary'; Scope = 'Machine'; Key = "$pol\InputPersonalization"; Name = 'RestrictImplicitInkCollection'; Value = 1 }
-        @{ Group = 'Inking & typing personalization'; Label = 'Custom inking and typing dictionary'; Scope = 'Machine'; Key = "$pol\InputPersonalization"; Name = 'RestrictImplicitTextCollection'; Value = 1 }
-        # 1 = required diagnostic data only
-        @{ Group = 'Diagnostics & feedback'; Label = 'Send optional diagnostic data';            Scope = 'Machine'; Key = "$pol\Windows\DataCollection"; Name = 'AllowTelemetry'; Value = 1 }
-        @{ Group = 'Diagnostics & feedback'; Label = 'Improve inking and typing';                Scope = 'Machine'; Key = "$cvp\TextInput";              Name = 'AllowLinguisticDataCollection'; Value = 0 }
-        # 0 = HTTP only: downloads from Microsoft, no peers on the network or internet
-        @{ Group = 'Delivery Optimization'; Label = 'Allow downloads from other devices';        Scope = 'Machine'; Key = "$pol\Windows\DeliveryOptimization"; Name = 'DODownloadMode'; Value = 0 }
-    )
+    $rows = @(Get-BBPrivacyPolicies)
 
     $failed = @{}
     $userRows = @($rows | Where-Object { $_.Scope -eq 'User' })
@@ -1264,7 +1312,17 @@ function Set-PrivacySetting {
         Set-Failure "Could not write the all-users privacy settings (local Group Policy): $($_.Exception.Message)"
     }
     foreach ($r in @($rows | Where-Object { $_.Scope -eq 'Machine' })) {
-        try { Set-RegistryValue -Path "$MachineRoot\$($r.Key)" -Name $r.Name -Value $r.Value -ErrorAction Stop }
+        try {
+            $policyPath = "$MachineRoot\$($r.Key)"
+            if ($r.Name -eq 'AllowTelemetry' -and (Test-Path -LiteralPath $policyPath -ErrorAction Stop)) {
+                $current = Get-ItemProperty -LiteralPath $policyPath -ErrorAction Stop
+                if ($null -ne $current.AllowTelemetry -and $current.AllowTelemetry -eq 0) {
+                    Add-BBDetail 'Preserved the existing stricter diagnostics policy (0).'
+                    continue
+                }
+            }
+            Set-RegistryValue -Path $policyPath -Name $r.Name -Value $r.Value -ErrorAction Stop
+        }
         catch {
             $failed[$r.Label] = $true
             Set-Failure "Could not turn off '$($r.Label)' ($($r.Name)): $($_.Exception.Message)"
@@ -1312,8 +1370,9 @@ function Get-TaskbarPin {
 # Replace removes Windows' and the OEM's default pins. PinGeneration="1" lets the user unpin an app
 # without the policy pinning it again (Windows 11 23H2/24H2 with the June 2025 update or later).
 function New-TaskbarLayoutXml {
-    param([object[]]$Pins)
-    $lines = foreach ($p in $Pins) { "        <taskbar:DesktopApp $($p.Attr) PinGeneration=`"1`"/>" }
+    param([object[]]$Pins, [bool]$SupportsGeneration = (Test-BBPinGeneration))
+    $generation = if ($SupportsGeneration) { ' PinGeneration="1"' } else { '' }
+    $lines = foreach ($p in $Pins) { "        <taskbar:DesktopApp $($p.Attr)$generation/>" }
     @"
 <?xml version="1.0" encoding="utf-8"?>
 <LayoutModificationTemplate
@@ -1333,7 +1392,7 @@ $($lines -join "`r`n")
 "@
 }
 
-# Clears the taskbar and pins only File Explorer, Firefox and PowerShell:
+# Requests replacement pins on sign-in, preserving the running shell until then.
 #  - account running setup: the "Start Layout" policy (StartLayoutFile + LockedStartLayout, the
 #    values the Group Policy setting writes), applied by Windows at the next sign-in
 #  - new user profiles: LayoutModification.xml in the Default profile
@@ -1357,8 +1416,10 @@ function Set-TaskbarLayout {
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         [IO.File]::WriteAllText($XmlPath, $xml, (New-Object Text.UTF8Encoding $false))
 
-        Set-RegistryValue -Path $PolicyKey -Name 'StartLayoutFile'   -Value $XmlPath -Type 'ExpandString'
-        Set-RegistryValue -Path $PolicyKey -Name 'LockedStartLayout' -Value 1
+        Set-RegistryValue -Path $PolicyKey -Name 'StartLayoutFile' -Value $XmlPath -Type 'ExpandString' -ErrorAction Stop
+        Set-RegistryValue -Path $PolicyKey -Name 'LockedStartLayout' -Value 1 -ErrorAction Stop
+        $policy = Get-ItemProperty -LiteralPath $PolicyKey -ErrorAction Stop
+        if ($policy.StartLayoutFile -ne $XmlPath -or $policy.LockedStartLayout -ne 1) { throw 'Could not verify the taskbar policy.' }
 
         if ([IO.Directory]::Exists($DefaultShell)) {
             $target = Join-Path $DefaultShell 'LayoutModification.xml'
@@ -1373,17 +1434,9 @@ function Set-TaskbarLayout {
         return
     }
 
-    # Clear the current pins so nothing old lingers before the layout applies
-    if (-not $NoExplorerRestart) { Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue }
-    if (Test-Path -LiteralPath $PinFolder) { Remove-Item -Path (Join-Path $PinFolder '*') -Force -ErrorAction SilentlyContinue }
-    Remove-Item -LiteralPath $TaskbandKey -Recurse -ErrorAction SilentlyContinue
-    if (-not $NoExplorerRestart) {
-        Start-Sleep -Seconds 2
-        if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
-        Start-Sleep -Seconds 3
-    }
-
-    Write-Host "  Taskbar pins: $(($pins | ForEach-Object { $_.Name }) -join ', ')." -ForegroundColor Green
+    # Leave current shortcuts and Taskband intact until Windows applies the replacement policy.
+    Add-BBDetail "Taskbar policy verified. Sign out and back in to apply: $(($pins | ForEach-Object { $_.Name }) -join ', ')."
+    Write-Host "  Requested taskbar pins: $(($pins | ForEach-Object { $_.Name }) -join ', ')." -ForegroundColor Green
     Write-Host "  Windows applies them at the next sign-in. Layout file: $XmlPath"
 }
 
@@ -1466,8 +1519,9 @@ function Invoke-VendorBloatRemoval {
     & (Join-Path $PSHOME 'powershell.exe') @psArgs | Out-Host
     $code = $LASTEXITCODE
 
-    if ($code -eq 0) { Write-Host "  $($info.Name) bloatware removal verified." -ForegroundColor Green }
-    else             { Set-Failure "$($info.Script) exited with code $code. Some $($info.Name) software may remain; see the lines above or $vendorLog." }
+    if ($code -eq 3010) { $script:RebootRequired = $true; Add-BBDetail 'Manufacturer removal needs a restart.' }
+    elseif ($code -eq 0) { Write-Host "  $($info.Name) bloatware removal verified." -ForegroundColor Green }
+    else { Set-Failure "$($info.Script) exited with code $code. Check $vendorLog." }
 }
 
 #endregion
@@ -1568,37 +1622,40 @@ function Start-UpdateTool {
         $p = @{ FilePath = $Exe; WindowStyle = 'Hidden'; PassThru = $true; ErrorAction = 'Stop' }
         if ($Arguments) { $p.ArgumentList = $Arguments }
         $proc = Start-Process @p
+        if ($script:BiosAttempted) { $script:BiosNoChange = $false }
     }
     catch {
         Set-Failure "Could not start $Name ($Exe): $($_.Exception.Message)"
         return $null
     }
     if (-not $proc.WaitForExit([int]($TimeoutMinutes * 60 * 1000))) {
-        Write-Warning "  $Name is still running after $TimeoutMinutes minutes. It keeps going in the background; setup continues."
+        $script:UpdateInFlight = $true
+        Write-Warning "$Name (PID $($proc.Id)) is still running after $TimeoutMinutes minutes. Leave it running and verify completion before restarting."
         return $null
     }
     $proc
 }
 
-# True when a laptop is running on battery (BIOS updates need AC power)
-function Test-OnBattery {
-    $batteries = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue)
-    # BatteryStatus 1 = discharging
-    [bool]($batteries | Where-Object { $_.BatteryStatus -eq 1 })
+# Verify AC independently of battery presence. Unknown is not an affirmative power check.
+function Test-BBAcPower {
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+    [Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -eq 'Online'
 }
 
-# BIOS updates change what BitLocker measures, so suspend it until the next restart
-# (it resumes on its own after one reboot). Only when protection is on.
 function Suspend-BitLockerOnce {
-    if (-not (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue)) { return }
-    try {
-        $vol = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop
-        if ($vol.ProtectionStatus -eq 'On') {
-            Suspend-BitLocker -MountPoint $env:SystemDrive -RebootCount 1 -ErrorAction Stop | Out-Null
-            Write-Host "  BitLocker on $env:SystemDrive suspended until the next restart (resumes automatically)."
-        }
+    # Returns true only when this process changed protection.
+    if (-not (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue)) {
+        throw 'Cannot check BitLocker protection. Verify it manually before a BIOS update.'
     }
-    catch { Write-Warning "  Could not suspend BitLocker: $($_.Exception.Message). The PC may ask for the recovery key after the BIOS update." }
+    $volume = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop
+    if ($volume.ProtectionStatus -eq 'Off') { return $false }
+    if ($volume.ProtectionStatus -ne 'On') { throw 'Unknown BitLocker protection status.' }
+    Suspend-BitLocker -MountPoint $env:SystemDrive -RebootCount 1 -ErrorAction Stop | Out-Null
+    if ((Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop).ProtectionStatus -ne 'Off') {
+        throw 'BitLocker suspension could not be confirmed.'
+    }
+    Add-BBDetail 'BitLocker suspended for one restart. Confirm protection after reboot.'
+    $true
 }
 
 # ---- HP ----
@@ -1624,6 +1681,11 @@ function Invoke-HPImageAssistant {
     Write-Host "  Running HP Image Assistant ($Category), up to $TimeoutMinutes minutes. Report: $ReportFolder"
     $proc = Start-UpdateTool -Exe $Exe -Arguments $hpiaArgs -Name 'HP Image Assistant' -TimeoutMinutes $TimeoutMinutes
     if ($proc -isnot [Diagnostics.Process]) { return }
+    Add-BBDetail "HP Image Assistant exit $($proc.ExitCode). Report: $ReportFolder"
+    if ($Category -eq 'BIOS') {
+        $script:BiosNoChange = ($proc.ExitCode -in 256,257,4096,4097,4098)
+        if ($proc.ExitCode -eq 0) { $script:RebootRequired = $true }
+    }
 
     $code = $proc.ExitCode
     $text = if ($HpiaExitCodes.ContainsKey($code)) { $HpiaExitCodes[$code] } else { 'Unknown result.' }
@@ -1649,7 +1711,7 @@ function Invoke-DellCommandUpdate {
         return
     }
 
-    # -reboot=disable: setup restarts at the end. For BIOS, Dell Command Update suspends BitLocker itself
+    # -reboot=disable: prompt the technician to restart. For BIOS, Dell Command Update suspends BitLocker itself
     # (without -autoSuspendBitLocker=enable it skips BIOS updates on BitLocker PCs).
     $dcuArgs = "/applyUpdates -updateType=$UpdateType -silent -reboot=disable -outputLog=`"$LogFile`""
     if ($UpdateType -eq 'bios') { $dcuArgs += ' -autoSuspendBitLocker=enable' }
@@ -1658,11 +1720,12 @@ function Invoke-DellCommandUpdate {
     if ($proc -isnot [Diagnostics.Process]) { return }
 
     $code = $proc.ExitCode
+    Add-BBDetail "Dell Command Update exit $code. Log: $LogFile"
     $text = if ($DcuExitCodes.ContainsKey($code)) { $DcuExitCodes[$code] } else { 'Unknown result.' }
     switch ($code) {
         { $_ -in 0, 500 } { Write-Host "  $text" -ForegroundColor Green }
         1 { Write-Host "  $text" -ForegroundColor Green; $script:RebootRequired = $true }
-        5 { Write-Warning "  $text"; $script:RebootRequired = $true }
+        5 { Set-Failure "$text"; $script:RebootRequired = $true }
         { $_ -in 3, 7 } { Write-Warning "  $text Get updates for this model from Windows Update or Dell's support site." }
         default { Set-Failure "Dell Command Update exited with code ${code}: $text See $LogFile." }
     }
@@ -1697,20 +1760,20 @@ function Invoke-LenovoSystemUpdate {
         '/CM -search A -action INSTALL -packagetypes 2,4 -includerebootpackages 3 -noreboot -noicon -nolicense'
     }
 
-    # Create only the keys that are missing, and remember the topmost one to remove afterwards
+    # Create only missing keys and restore the one policy value we change
     $segments = 'Lenovo', 'System Update', 'UserSettings', 'General'
-    $path = $PolicyRoot; $created = $null
+    $path = $PolicyRoot
     foreach ($seg in $segments) {
         $path = Join-Path $path $seg
         if (-not (Test-Path -LiteralPath $path)) {
             New-Item -Path $path -Force | Out-Null
-            if (-not $created) { $created = $path }
         }
     }
     $old = (Get-ItemProperty -LiteralPath $path -Name 'AdminCommandLine' -ErrorAction SilentlyContinue).AdminCommandLine
 
     try {
-        Set-ItemProperty -LiteralPath $path -Name 'AdminCommandLine' -Value $cmdLine -Type String
+        Set-ItemProperty -LiteralPath $path -Name 'AdminCommandLine' -Value $cmdLine -Type String -ErrorAction Stop
+        if ((Get-ItemProperty -LiteralPath $path -ErrorAction Stop).AdminCommandLine -ne $cmdLine) { throw 'Could not verify Lenovo policy.' }
         Write-Host "  Running Lenovo System Update ($Kind), up to $TimeoutMinutes minutes."
         Write-Host "  Command line (AdminCommandLine policy): $cmdLine"
         $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -1721,19 +1784,23 @@ function Invoke-LenovoSystemUpdate {
             Start-Sleep -Seconds 5
         }
         if (Get-Process -Name $WaitForProcess -ErrorAction SilentlyContinue) {
-            Write-Warning "  Lenovo System Update is still running after $TimeoutMinutes minutes. It keeps going in the background; setup continues."
+            $script:UpdateInFlight = $true
+            Write-Warning "Lenovo System Update is still running after $TimeoutMinutes minutes. Verify completion before restarting."
             return
         }
         # Lenovo doesn't document tvsu.exe exit codes, so only 0 is reported as clean
         if ($proc.ExitCode -eq 0) { Write-Host '  Lenovo System Update finished. Installed updates are listed in System Update > Update history.' -ForegroundColor Green }
-        else { Write-Warning "  Lenovo System Update exited with code $($proc.ExitCode). Check System Update > Update history." }
-        if ($Kind -eq 'Drivers') { $script:RebootRequired = $true }   # type 3 updates wait for a restart
+        else { Set-Failure "Lenovo System Update exited with code $($proc.ExitCode). Check System Update > Update history." }
+        Add-BBDetail "Lenovo System Update exit $($proc.ExitCode). Verify packages in Update history."
+        if ($proc.ExitCode -eq 0) { $script:RebootRequired = $true }
     }
     finally {
         # Put the policy back the way it was
-        if ($created) { Remove-Item -LiteralPath $created -Recurse -Force -ErrorAction SilentlyContinue }
-        elseif ($null -ne $old) { Set-ItemProperty -LiteralPath $path -Name 'AdminCommandLine' -Value $old -Type String }
-        else { Remove-ItemProperty -LiteralPath $path -Name 'AdminCommandLine' -ErrorAction SilentlyContinue }
+        if ($null -ne $old) { Set-ItemProperty -LiteralPath $path -Name 'AdminCommandLine' -Value $old -Type String -ErrorAction Stop }
+        elseif (Get-ItemProperty -LiteralPath $path -Name 'AdminCommandLine' -ErrorAction SilentlyContinue) {
+            Remove-ItemProperty -LiteralPath $path -Name 'AdminCommandLine' -ErrorAction Stop
+        }
+        # Keep empty keys. Removing a whole subtree could destroy other settings written during setup.
     }
 }
 
@@ -1762,18 +1829,40 @@ function Invoke-BiosUpdate {
         Write-Warning "  BIOS updates aren't set up for $($Device.Info.Name). Run $($Device.Info.ToolName) by hand."
         return
     }
-    if (Test-OnBattery) {
-        Set-Failure 'BIOS update skipped: the PC is running on battery. Plug in the charger and run the BIOS update again.'
+    $kind = $Device.Info.Drivers
+    $tool = switch ($kind) {
+        'HPIA' { Find-HPImageAssistant }
+        'DCU'  { Find-DellCommandUpdate }
+        'LSU'  { Find-LenovoSystemUpdate }
+    }
+    if (-not $tool) { Set-Failure 'A signed BIOS update tool was not found.'; return }
+    if (Get-Process -Name HPImageAssistant,dcu-cli,tvsu,Tvsukernel -ErrorAction SilentlyContinue) {
+        Set-Failure 'An update tool is already running. Verify it has finished before retrying BIOS.'
         return
     }
-    switch ($Device.Info.Drivers) {
-        'HPIA' { Suspend-BitLockerOnce; Invoke-HPImageAssistant -Category 'BIOS' }
-        'DCU'  { Invoke-DellCommandUpdate -UpdateType 'bios' }   # suspends BitLocker itself
-        'LSU'  {
-            Write-Warning '  Lenovo System Update prompts before BIOS/firmware updates and restarts the PC within 5 minutes.'
-            Suspend-BitLockerOnce
-            Invoke-LenovoSystemUpdate -Kind 'BIOS'
-            $script:RebootRequired = $true
+    if (-not (Test-BBAcPower)) { Set-Failure 'BIOS update deferred. Connect AC power and verify power status.'; return }
+    $suspended = $false
+    $script:BiosNoChange = $true
+    try {
+        if ($kind -ne 'DCU') {
+            $suspended = Suspend-BitLockerOnce
+            if ($suspended -and $script:Run) { $script:Run.CheckProtection = $true }
+        }
+        switch ($kind) {
+            'HPIA' { Invoke-HPImageAssistant -Category 'BIOS' -Exe $tool }
+            'DCU'  { Invoke-DellCommandUpdate -UpdateType 'bios' -Exe $tool }
+            'LSU'  {
+                Write-Warning 'Lenovo System Update may restart the PC within 5 minutes.'
+                Invoke-LenovoSystemUpdate -Kind 'BIOS' -Exe $tool
+            }
+        }
+    } finally {
+        if ($suspended -and $script:BiosNoChange) {
+            Resume-BitLocker -MountPoint $env:SystemDrive -ErrorAction Stop | Out-Null
+            if ($script:Run) { $script:Run.CheckProtection = $false }
+            Add-BBDetail 'No update staged. BitLocker protection resumed.'
+        } elseif ($suspended -and -not $script:RebootRequired) {
+            Write-Warning 'Firmware staging is uncertain. Verify update status and restore BitLocker protection when safe.'
         }
     }
 }
@@ -1959,9 +2048,10 @@ function Invoke-Win11Debloat {
     }
 
     Write-Host "  Win11Debloat $($info.Version), $($known.Count) tweak(s): $($known -join ', ')"
-    Write-Host '  Per-user tweaks apply to the account running setup. Explorer restarts at the end.'
+    Write-Host '  Per-user tweaks apply to the account running setup. Sign in again to apply shell changes.'
 
     $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $info.Path, '-Silent', '-LogPath', $LogFolder)
+    if ('NoRestartExplorer' -in $info.Parameters) { $psArgs += '-NoRestartExplorer' }
     $psArgs += @($known | ForEach-Object { "-$_" })
 
     & (Join-Path $PSHOME 'powershell.exe') @psArgs | Out-Host
@@ -2094,7 +2184,8 @@ function Invoke-ComponentCleanup {
     Write-Host "  Windows Update cleanup (DISM, up to $TimeoutMinutes minutes)..."
     $proc = Start-Process -FilePath $FilePath -ArgumentList $Arguments -WindowStyle Hidden -PassThru
     if (-not $proc.WaitForExit([int]($TimeoutMinutes * 60 * 1000))) {
-        Write-Warning "  DISM is still cleaning up after $TimeoutMinutes minutes. It keeps running in the background; setup continues."
+        $script:UpdateInFlight = $true
+        Write-Warning "DISM (PID $($proc.Id)) is still running. Verify completion before rebooting."
         return
     }
     switch ($proc.ExitCode) {
@@ -2137,6 +2228,7 @@ function Invoke-DiskCleanup {
     Invoke-ComponentCleanup -TimeoutMinutes $DismTimeoutMinutes
 
     $drive = Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':')) -ErrorAction SilentlyContinue
+    Add-BBDetail ('Temp and error-report files freed: {0:N1} MB' -f ($total / 1MB))
     if ($drive -and $freeBefore) {
         Write-Host ('Disk Cleanup complete. Free space on {0}: {1:N1} GB (was {2:N1} GB).' -f $env:SystemDrive, ($drive.Free / 1GB), ($freeBefore / 1GB)) -ForegroundColor Green
     }
@@ -2153,16 +2245,19 @@ function New-SetupRestorePoint {
     $previous = (Get-ItemProperty -Path $srKey -Name $freqName -ErrorAction SilentlyContinue).$freqName
 
     try {
-        Enable-ComputerRestore -Drive 'C:\' -ErrorAction Stop
-
-        vssadmin Resize ShadowStorage /For=C: /On=C: /MaxSize=5% | Out-Host
-        if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not resize shadow storage. Using the Windows default.' }
+        Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction Stop
+        $before = (Get-ComputerRestorePoint -ErrorAction Stop | Measure-Object SequenceNumber -Maximum).Maximum
 
         # Windows skips restore points made within 24 hours of the last one unless this is 0
         Set-RegistryValue -Path $srKey -Name $freqName -Value 0
 
-        Checkpoint-Computer -Description 'Initial Setup' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
-        Write-Host "Restore point 'Initial Setup' created." -ForegroundColor Green
+        $description = 'BloatBlaster before setup'
+        Checkpoint-Computer -Description $description -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
+        $point = Get-ComputerRestorePoint -ErrorAction Stop | Where-Object { $_.Description -eq $description -and $_.SequenceNumber -gt $before } |
+            Sort-Object SequenceNumber -Descending | Select-Object -First 1
+        if (-not $point) { throw 'A new checkpoint could not be verified.' }
+        Add-BBDetail "Pre-setup restore point verified (#$($point.SequenceNumber))."
+        Write-Host 'Pre-setup restore point created.' -ForegroundColor Green
     }
     catch {
         Set-Failure "Restore point not created: $($_.Exception.Message)"
@@ -2256,7 +2351,7 @@ function Install-Agent {
 
     if (-not (Test-Path -LiteralPath $Folder -PathType Container)) {
         if ($script:AgentsFolderGiven) {
-            Write-Warning "Agents folder not found at $Folder. Skipping agent installation."
+            Set-Failure "Agents folder not found at $Folder. Skipping agent installation."
         }
         else {
             Write-Warning "No agents folder found. Looked in: $((Get-AgentsFolderCandidate) -join '; '). Skipping agent installation."
@@ -2265,15 +2360,22 @@ function Install-Agent {
     }
     Write-Host "  Agents folder: $Folder"
 
-    $msiFiles = @(Get-ChildItem -Path $Folder -Filter *.msi -File)
+    $msiFiles = @(Get-ChildItem -LiteralPath $Folder -Filter *.msi -File -ErrorAction Stop)
     if ($msiFiles.Count -eq 0) {
         Write-Warning "No MSI files found in $Folder."
         return
     }
 
     foreach ($msi in $msiFiles) {
+        $approved = @($script:AgentPlan | Where-Object { $_.Target -eq $msi.FullName })
+        if ($approved.Count -ne 1 -or (Get-FileHash -LiteralPath $msi.FullName -Algorithm SHA256).Hash -ne $approved[0].Identity) {
+            Set-Failure "Installer changed since inventory: $($msi.Name). Start a new preview."
+            continue
+        }
         $code = Get-MsiProductCode -Path $msi.FullName
+        if (-not $code) { Set-Failure "Cannot verify MSI product code for $($msi.Name)."; continue }
         if ($code -and (Test-MsiProductInstalled -ProductCode $code)) {
+            Add-BBDetail "$($msi.Name) already registered ($code)."
             Write-Host "  $($msi.Name) is already installed. Skipping." -ForegroundColor DarkGray
             continue
         }
@@ -2288,6 +2390,11 @@ function Install-Agent {
             0                       { Write-Host "  Installed $($msi.Name)." -ForegroundColor Green }
             { $_ -in 1641, 3010 }   { Write-Host "  Installed $($msi.Name) (reboot required)." -ForegroundColor Green; $script:RebootRequired = $true }
             default                 { Set-Failure "$($msi.Name) failed with exit code $($proc.ExitCode). See $msiLog" }
+        }
+        if ($proc.ExitCode -eq 0 -and -not (Test-MsiProductInstalled -ProductCode $code)) {
+            Set-Failure "Installer returned success but $($msi.Name) is not registered."
+        } elseif ($proc.ExitCode -in 0,1641,3010) {
+            Add-BBDetail "$($msi.Name) installer exit $($proc.ExitCode), product $code."
         }
     }
 }
@@ -2324,6 +2431,9 @@ function Install-Office {
     Write-Host 'Installing Microsoft 365...'
     $proc = Start-Process -FilePath $setupExe -ArgumentList "/configure `"$xmlFile`"" -WorkingDirectory $Folder -Wait -PassThru -NoNewWindow
     if ($proc.ExitCode -eq 0) {
+        $version = Get-BBOfficeVersion
+        if (-not $version) { Write-Warning 'Office setup returned success but Microsoft 365 could not be verified.' }
+        else { Add-BBDetail "Microsoft 365 version $version verified." }
         Write-Host 'Microsoft 365 installed.' -ForegroundColor Green
     }
     else {
@@ -2335,228 +2445,269 @@ function Install-Office {
 
 #region ---------- Main ----------
 
-Assert-SupportedContext
-
-$script:AgentsFolderGiven = [bool]$AgentsFolder
-if (-not $AgentsFolder) {
-    $AgentsFolder = Resolve-AgentsFolder
-}
-
-if (-not $VendorScriptsFolder) {
-    $base = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-    $VendorScriptsFolder = Join-Path $base 'Vendors'
-}
-
-if (-not (Test-Path $LogFolder)) { New-Item -ItemType Directory -Path $LogFolder -Force | Out-Null }
-$logFile = Join-Path $LogFolder ('BloatBlaster_{0}_{1:yyyyMMdd_HHmmss}.log' -f $env:COMPUTERNAME, (Get-Date))
-Start-Transcript -Path $logFile | Out-Null
-
+$script:Run = $null
+$transcribing = $false
+$lock = $null
+$ownsLock = $false
+$outcome = 'Failed'
+$message = 'Setup did not complete.'
+$hash = ''
+$code = 1
 try {
-    Test-RunningAsConsoleUser
-
-    $device        = Get-DeviceVendor -Override $Vendor
-    $doVendorBloat = [bool]$RemoveVendorBloat
-    $doVendorTool  = [bool]$InstallVendorTool
-    $doDrivers     = [bool]$InstallDriverUpdates
-    $doBios        = [bool]$InstallBiosUpdate
-    $doMcAfee      = [bool]$RemoveMcAfee
-    $mcafeeClose   = [bool]$McAfeeCloseBrowsers
-    $doWin11Debloat = [bool]$RunWin11Debloat
-    # Explicit -Win11DebloatOptions (even empty) wins; otherwise the catalog defaults
-    # (@() around the if: an empty result would otherwise become $null)
-    $debloatOptions = @(if ($PSBoundParameters.ContainsKey('Win11DebloatOptions')) { $Win11DebloatOptions | Where-Object { $_ } }
-                        else { $Win11DebloatCatalog | Where-Object { $_.Default } | ForEach-Object { $_.Id } })
-    foreach ($id in $debloatOptions) {
-        if ($id -notin $Win11DebloatCatalog.Id) { Write-Warning "Win11Debloat option '$id' is not in the BloatBlaster list; passing it anyway." }
+    $ErrorActionPreference = 'Stop'
+    Assert-SupportedContext
+    if (([int][bool]$PlanOnly + [int][bool]$Resume + [int][bool]$RetryFailed) -gt 1) {
+        throw 'Choose one of -PlanOnly, -Resume and -RetryFailed.'
     }
-
-    if ($Unattended) {
-        # Answers come from parameters (e.g. BloatBlaster_GUI.ps1)
-        Write-Section 'Setup options (unattended)'
-        $selectedOptional = @($OptionalSoftware | Where-Object { $_.Id -in $OptionalAppIds })
-        foreach ($id in $OptionalAppIds) {
-            if ($id -notin $OptionalSoftware.Id) { Write-Warning "Unknown optional app ID ignored: $id" }
+    if (-not $PlanOnly) {
+        $lock = [Threading.Mutex]::new($false,'Global\BloatBlaster.TechnicianSetup')
+        try { $ownsLock = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsLock = $true }
+        if (-not $ownsLock) { throw 'Another BloatBlaster setup is running.' }
+    }
+    if ($Resume -or $RetryFailed) {
+        $extra = @($PSBoundParameters.Keys | Where-Object { $_ -notin 'Unattended','SessionId','Resume','RetryFailed','Verbose','Debug','ErrorAction','WarningAction','InformationAction' })
+        if ($extra.Count) { throw 'Resume and Retry use the saved choices. Remove other setup parameters.' }
+        $script:Run = Get-BBLastRun
+        if (-not $script:Run) { throw 'No saved run was found for this account on this PC.' }
+        if ($script:Run.Version -ne (Get-BBScriptVersion)) { throw 'Setup code changed. Start a new preview and run.' }
+        if ($RetryFailed -and -not $script:Run.CanRetry) { throw 'No failed steps to retry.' }
+        if ($Resume -and -not $script:Run.CanResume) { throw 'No pending work. Use Retry failed steps for failures.' }
+        $settings = $script:Run.Settings
+        $LogFolder = $settings.LogFolder
+        $device = Get-DeviceVendor -Override $settings.Vendor
+        if ($device.Key -ne $settings.DeviceKey) { throw 'Manufacturer changed. Start a new preview.' }
+        if ($script:Run.PendingUpdate) {
+            if (Get-Process -Name HPImageAssistant,dcu-cli,tvsu,Tvsukernel,dism -ErrorAction SilentlyContinue) {
+                throw 'Update or servicing work is still running. Wait for it to finish.'
+            }
+            $script:Run.PendingUpdate=''
         }
-        $doTaskbar  = [bool]$ResetTaskbar
-        $doStart    = [bool]$CleanStartMenu
-        $doPrivacy  = [bool]$SetPrivacy
-        $doTimeZone = [bool]$SetTimeZone
-        $doOffice   = [bool]$InstallOffice
-        $doSac      = [bool]$DisableSmartAppControl
+        $work = @(Get-BBWork -Run $script:Run -Retry:$RetryFailed -BootId (Get-BBBootId))
     }
     else {
-        # Ask everything up front so the rest runs unattended
-        Write-Section 'Setup questions'
-        $selectedOptional = @(Select-OptionalSoftware -Catalog $OptionalSoftware)
-        $doTaskbar        = Read-YesNo "`nClear the taskbar and pin only File Explorer, Firefox and PowerShell?"
-        $doStart          = Read-YesNo "Turn off recent files and 'Show mobile device' in the Start menu?"
-        $doPrivacy        = Read-YesNo 'Turn off personalized offers, advertising ID, optional diagnostic data, inking/typing personalization and update sharing with other devices?'
-        $doTimeZone       = Read-YesNo 'Set the time zone to Central Standard Time?'
-        $doOffice         = Read-YesNo 'Install Microsoft 365?'
-
-        # Only ask when Smart App Control is actually on (or evaluating)
-        $doSac   = [bool]$DisableSmartAppControl
-        $sacNow  = Get-SmartAppControlState
-        if (-not $doSac -and $sacNow -in 'On', 'Evaluation') {
-            $doSac = Read-YesNo "Smart App Control is '$sacNow'. Turn it off? (It usually can't be turned back on without reinstalling Windows.)"
+        if ($PlanOnly) { $Unattended = $true }
+        $script:AgentsFolderGiven = [bool]$AgentsFolder
+        if (-not $AgentsFolder) { $AgentsFolder = Resolve-AgentsFolder }
+        if (-not $VendorScriptsFolder) { $VendorScriptsFolder = Join-Path $PSScriptRoot 'Vendors' }
+        $LogFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LogFolder)
+        $AgentsFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AgentsFolder)
+        $OfficeFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OfficeFolder)
+        $VendorScriptsFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($VendorScriptsFolder)
+        $device = Get-DeviceVendor -Override $Vendor
+        $doVendorBloat = [bool]$RemoveVendorBloat
+        $doVendorTool  = [bool]$InstallVendorTool
+        $doDrivers     = [bool]$InstallDriverUpdates
+        $doBios        = [bool]$InstallBiosUpdate
+        $doMcAfee      = [bool]$RemoveMcAfee
+        $mcafeeClose   = [bool]$McAfeeCloseBrowsers
+        $doWin11Debloat = [bool]$RunWin11Debloat
+        # Explicit -Win11DebloatOptions (even empty) wins; otherwise the catalog defaults
+        # (@() around the if: an empty result would otherwise become $null)
+        $debloatOptions = @(if ($PSBoundParameters.ContainsKey('Win11DebloatOptions')) { $Win11DebloatOptions | Where-Object { $_ } }
+                            else { $Win11DebloatCatalog | Where-Object { $_.Default } | ForEach-Object { $_.Id } })
+        foreach ($id in $debloatOptions) {
+            if ($id -notin $Win11DebloatCatalog.Id) { throw "Unknown Win11Debloat option '$id'." }
         }
 
-        # Brand-specific cleanup and driver tool
-        if ($device.Key) {
-            $info = $device.Info
-            Write-Host "`nThis PC: $($device.Manufacturer) $($device.Model) (using $($info.Name) options)" -ForegroundColor Cyan
-            if (-not $doVendorBloat) {
-                $doVendorBloat = Read-YesNo "Remove $($info.Name) bloatware with $($info.Script)?"
+        if ($Unattended) {
+            # Answers come from parameters (e.g. BloatBlaster_GUI.ps1)
+            Write-Section 'Setup options (unattended)'
+            $selectedOptional = @($OptionalSoftware | Where-Object { $_.Id -in $OptionalAppIds })
+            foreach ($id in $OptionalAppIds) {
+                if ($id -notin $OptionalSoftware.Id) { Write-Warning "Unknown optional app ID ignored: $id" }
             }
-            if (-not $doVendorTool) {
-                $doVendorTool = Read-YesNo "Install $($info.ToolName)?"
-            }
-            if (-not $doDrivers -and $info.Drivers) {
-                $doDrivers = Read-YesNo "Install $($info.Name) driver and firmware updates silently with $($info.ToolName)? (BIOS not included)"
-            }
-            if (-not $doBios -and $info.Drivers) {
-                $restart = if ($info.Drivers -eq 'LSU') { 'Lenovo System Update restarts the PC within 5 minutes' } else { 'it finishes on the next restart' }
-                $doBios = Read-YesNo "Install BIOS updates with $($info.ToolName) at the end of setup? (Needs AC power; BitLocker is suspended for one restart; $restart)"
-            }
+            $doTaskbar  = [bool]$ResetTaskbar
+            $doStart    = [bool]$CleanStartMenu
+            $doPrivacy  = [bool]$SetPrivacy
+            $doTimeZone = [bool]$SetTimeZone
+            $doOffice   = [bool]$InstallOffice
+            $doSac      = [bool]$DisableSmartAppControl
         }
         else {
-            Write-Host "`nThis PC: '$($device.Manufacturer)'. No Dell/HP/Lenovo cleanup or driver tool applies (use -Vendor to force one)."
-        }
+            # Ask everything up front so the rest runs unattended
+            Write-Section 'Setup questions'
+            $selectedOptional = @(Select-OptionalSoftware -Catalog $OptionalSoftware)
+            $doTaskbar        = Read-YesNo "`nSet a taskbar layout with File Explorer, Firefox and PowerShell on next sign-in?"
+            $doStart          = Read-YesNo "Turn off recent files and 'Show mobile device' in the Start menu?"
+            $doPrivacy        = Read-YesNo 'Turn off personalized offers, advertising ID, optional diagnostic data, inking/typing personalization and update sharing with other devices?'
+            $doTimeZone       = Read-YesNo 'Set the time zone to Central Standard Time?'
+            $doOffice         = Read-YesNo 'Install Microsoft 365?'
 
-        # McAfee: only ask when some is installed
-        if (-not $doMcAfee) {
-            $mcafeeFound = @(Get-McAfeeSoftware)
-            if ($mcafeeFound.Count) {
-                Write-Host "`nMcAfee software found: $($mcafeeFound -join ', ')" -ForegroundColor Cyan
-                $doMcAfee = Read-YesNo "Remove McAfee software and browser extensions with $McAfeeScriptName?"
+            # Only ask when Smart App Control is actually on (or evaluating)
+            $doSac   = [bool]$DisableSmartAppControl
+            $sacNow  = Get-SmartAppControlState
+            if (-not $doSac -and $sacNow -in 'On', 'Evaluation') {
+                $doSac = Read-YesNo "Smart App Control is '$sacNow'. Turn it off? (It usually can't be turned back on without reinstalling Windows.)"
             }
-            else { Write-Host "`nNo McAfee software found." }
-        }
-        # Win11Debloat with the default tweak list (use -Win11DebloatOptions for a custom list)
-        if (-not $doWin11Debloat) {
-            $w11 = Get-Win11DebloatInfo -Folder $VendorScriptsFolder
-            if ($w11 -and $debloatOptions.Count) {
-                $labels = @($debloatOptions | ForEach-Object { $id = $_; $hit = $Win11DebloatCatalog | Where-Object { $_.Id -eq $id }; if ($hit) { $hit.Name } else { $id } })
-                Write-Host "`nWin11Debloat $($w11.Version) tweaks:" -ForegroundColor Cyan
-                foreach ($l in $labels) { Write-Host "  - $l" }
-                $doWin11Debloat = Read-YesNo 'Run Win11Debloat with these tweaks?'
+
+            # Brand-specific cleanup and driver tool
+            if ($device.Key) {
+                $info = $device.Info
+                Write-Host "`nThis PC: $($device.Manufacturer) $($device.Model) (using $($info.Name) options)" -ForegroundColor Cyan
+                if (-not $doVendorBloat) {
+                    $doVendorBloat = Read-YesNo "Remove $($info.Name) bloatware with $($info.Script)?"
+                }
+                if (-not $doVendorTool) {
+                    $doVendorTool = Read-YesNo "Install $($info.ToolName)?"
+                }
+                if (-not $doDrivers -and $info.Drivers) {
+                    $doDrivers = Read-YesNo "Install $($info.Name) driver and firmware updates silently with $($info.ToolName)? (BIOS not included)"
+                }
+                if (-not $doBios -and $info.Drivers) {
+                    $restart = if ($info.Drivers -eq 'LSU') { 'Lenovo System Update restarts the PC within 5 minutes' } else { 'it finishes on the next restart' }
+                    $doBios = Read-YesNo "Install BIOS updates with $($info.ToolName) at the end of setup? (Needs AC power; BitLocker is suspended for one restart; $restart)"
+                }
+            }
+            else {
+                Write-Host "`nThis PC: '$($device.Manufacturer)'. No Dell/HP/Lenovo cleanup or driver tool applies (use -Vendor to force one)."
+            }
+
+            # McAfee: only ask when some is installed
+            if (-not $doMcAfee) {
+                $mcafeeFound = @(Get-McAfeeSoftware)
+                if ($mcafeeFound.Count) {
+                    Write-Host "`nMcAfee software found: $($mcafeeFound -join ', ')" -ForegroundColor Cyan
+                    $doMcAfee = Read-YesNo "Remove McAfee software and browser extensions with $McAfeeScriptName?"
+                }
+                else { Write-Host "`nNo McAfee software found." }
+            }
+            # Win11Debloat with the default tweak list (use -Win11DebloatOptions for a custom list)
+            if (-not $doWin11Debloat) {
+                $w11 = Get-Win11DebloatInfo -Folder $VendorScriptsFolder
+                if ($w11 -and $debloatOptions.Count) {
+                    $labels = @($debloatOptions | ForEach-Object { $id = $_; $hit = $Win11DebloatCatalog | Where-Object { $_.Id -eq $id }; if ($hit) { $hit.Name } else { $id } })
+                    Write-Host "`nWin11Debloat $($w11.Version) tweaks:" -ForegroundColor Cyan
+                    foreach ($l in $labels) { Write-Host "  - $l" }
+                    $doWin11Debloat = Read-YesNo 'Run Win11Debloat with these tweaks?'
+                }
+            }
+
+            if ($doMcAfee -and -not $mcafeeClose -and (Test-BrowserRunning)) {
+                $mcafeeClose = Read-YesNo 'A browser is open. Close Chrome/Edge/Firefox during McAfee removal so its extensions can be removed now? (Unsaved browser work is lost.)'
             }
         }
 
-        if ($doMcAfee -and -not $mcafeeClose -and (Test-BrowserRunning)) {
-            $mcafeeClose = Read-YesNo 'A browser is open. Close Chrome/Edge/Firefox during McAfee removal so its extensions can be removed now? (Unsaved browser work is lost.)'
+        # Brand options only apply to a recognised brand
+        if (-not $device.Key -and ($doVendorBloat -or $doVendorTool -or $doDrivers -or $doBios)) {
+            Write-Warning "Manufacturer '$($device.Manufacturer)' is not Dell, HP or Lenovo. Skipping brand cleanup, driver tool and driver/BIOS updates (use -Vendor to force one)."
+            $doVendorBloat = $false
+            $doVendorTool  = $false
+            $doDrivers     = $false
+            $doBios        = $false
         }
-    }
-
-    # Brand options only apply to a recognised brand
-    if (-not $device.Key -and ($doVendorBloat -or $doVendorTool -or $doDrivers -or $doBios)) {
-        Write-Warning "Manufacturer '$($device.Manufacturer)' is not Dell, HP or Lenovo. Skipping brand cleanup, driver tool and driver/BIOS updates (use -Vendor to force one)."
-        $doVendorBloat = $false
-        $doVendorTool  = $false
-        $doDrivers     = $false
-        $doBios        = $false
-    }
-    if (($doDrivers -or $doBios) -and -not $device.Info.Drivers) {
-        Write-Warning "Silent driver/BIOS updates aren't set up for $($device.Info.Name). Skipping them."
-        $doDrivers = $false
-        $doBios    = $false
-    }
-    # Driver and BIOS updates need the brand tool, so install it too (winget skips it if already there)
-    if ($doDrivers -or $doBios) { $doVendorTool = $true }
-
-    # The driver tool installs with the other apps (it's offered for the detected brand only,
-    # not in the optional apps list)
-    if ($doVendorTool -and $device.Info.ToolId -notin @($selectedOptional | ForEach-Object { $_.Id })) {
-        $selectedOptional += @{ Name = $device.Info.ToolName; Id = $device.Info.ToolId }
-    }
-    if ($doVendorTool -and 'Apps' -in $SkipStep) {
-        Write-Warning "$($device.Info.ToolName) will not be installed because the Apps step is skipped."
-    }
-
-    Write-Host "`nOptional apps:  $(if ($selectedOptional.Count) { ($selectedOptional | ForEach-Object { $_.Name }) -join ', ' } else { 'None' })"
-    Write-Host "Taskbar pins:   $(if ($doTaskbar) { 'File Explorer, Firefox, PowerShell' } else { 'Not changed' })"
-    Write-Host "Start cleanup:  $doStart"
-    Write-Host "Privacy:        $doPrivacy"
-    Write-Host "Set time zone:  $doTimeZone"
-    Write-Host "Install M365:   $doOffice"
-    Write-Host "Disable SAC:    $doSac"
-    if ($device.Key) {
-        Write-Host "Manufacturer:   $($device.Info.Name) ($($device.Manufacturer) $($device.Model))"
-        Write-Host "Brand cleanup:  $doVendorBloat"
-        Write-Host "Driver tool:    $(if ($doVendorTool) { $device.Info.ToolName } else { 'False' })"
-        Write-Host "Driver updates: $(if ($doDrivers) { 'True (drivers and firmware)' } else { 'False' })"
-        Write-Host "BIOS update:    $(if ($doBios) { 'True (last step)' } else { 'False' })"
-    }
-    else {
-        Write-Host "Manufacturer:   $($device.Manufacturer) (no brand options)"
-    }
-    Write-Host "Remove McAfee:  $doMcAfee$(if ($doMcAfee -and $mcafeeClose) { ' (closing browsers)' })"
-    if ($doWin11Debloat -and $debloatOptions.Count -eq 0) {
-        Write-Host "`nWin11Debloat: no tweaks selected, so it won't run."
-        $doWin11Debloat = $false
-    }
-    Write-Host "Win11Debloat:   $doWin11Debloat$(if ($doWin11Debloat) { " ($($debloatOptions.Count) tweak(s))" })"
-    if ($SkipStep.Count) { Write-Host "Skipping:       $($SkipStep -join ', ')" }
-    Write-Host "`nAll questions answered. The rest of setup runs unattended." -ForegroundColor Green
-
-    if ('WinGet'        -notin $SkipStep) { [void](Initialize-WinGet) }
-    if ('WindowsUpdate' -notin $SkipStep) { Invoke-WindowsUpdate -MaxCycles $MaxUpdateCycles }
-    if ('Bloatware'     -notin $SkipStep) { Remove-Bloatware -Apps $AppsToRemove }
-    # McAfee before the brand cleanup: the brand scripts also target McAfee but can't remove it silently
-    if ($doMcAfee) { Invoke-McAfeeRemoval -Folder $VendorScriptsFolder -CloseBrowsers:$mcafeeClose }
-    # Before app installs, so the driver tool is installed fresh after the brand cleanup
-    if ($doVendorBloat) { Invoke-VendorBloatRemoval -Device $device -Folder $VendorScriptsFolder -KeepTool:$doVendorTool }
-    # Before app installs, since Smart App Control can block some installers
-    if ($doSac) { Disable-SmartAppControl } else { Write-Host "`nSmart App Control not changed." }
-    if ('Apps'          -notin $SkipStep) { Install-Application -Required $RequiredApps -Optional $selectedOptional }
-    # After the apps step, which installs the brand tool
-    if ($doDrivers) { Invoke-DriverUpdate -Device $device }
-    if ('Power'         -notin $SkipStep) { Set-PowerSetting }
-    if ('Startup'       -notin $SkipStep) { Disable-StartupApp }
-    if ($doWin11Debloat) { Invoke-Win11Debloat -Folder $VendorScriptsFolder -Options $debloatOptions }
-
-    if ($doStart)    { Set-StartMenuCleanup } else { Write-Host "`nStart menu not changed." }
-    if ($doPrivacy)  { Set-PrivacySetting }   else { Write-Host "`nPrivacy settings not changed." }
-    if ($doTaskbar)  { Set-TaskbarLayout }    else { Write-Host "`nTaskbar not changed." }
-    if ($doTimeZone) { Set-CentralTimeZone } else { Write-Host "`nTime zone not changed." }
-
-    if ('DiskCleanup'  -notin $SkipStep) { Invoke-DiskCleanup }
-    if ('RestorePoint' -notin $SkipStep) { New-SetupRestorePoint }
-    if ('Agents'       -notin $SkipStep) { Install-Agent -Folder $AgentsFolder }
-
-    if ($doOffice) { Install-Office -Folder $OfficeFolder -ConfigFile $OfficeConfigFile }
-    else           { Write-Host "`nMicrosoft 365 not installed." }
-
-    # BIOS last of the automatic steps: it restarts the PC (Lenovo within 5 minutes)
-    if ($doBios) { Invoke-BiosUpdate -Device $device }
-
-    # Last, so its window and any restart prompt don't interrupt the rest of setup
-    if ($script:McAfeeWpsUninstaller) {
-        if ($doBios -and $device.Info.Drivers -eq 'LSU') {
-            # Lenovo's BIOS restart would cut the McAfee uninstall short
-            Write-Warning 'McAfee still needs uninstalling. After the BIOS restart, uninstall McAfee from Settings > Apps > Installed apps, restart, then run Vendors\Remove_McAfee_ConsumerExtras.ps1 again.'
+        if (($doDrivers -or $doBios) -and -not $device.Info.Drivers) {
+            Write-Warning "Silent driver/BIOS updates aren't set up for $($device.Info.Name). Skipping them."
+            $doDrivers = $false
+            $doBios    = $false
         }
-        else { Start-McAfeeWpsUninstaller -Uninstaller $script:McAfeeWpsUninstaller }
+        # Driver and BIOS updates need the brand tool, so install it too (winget skips it if already there)
+        if ($doDrivers -or $doBios) { $doVendorTool = $true }
+
+        # The driver tool installs with the other apps (it's offered for the detected brand only,
+        # not in the optional apps list)
+        if ($doVendorTool -and $device.Info.ToolId -notin @($selectedOptional | ForEach-Object { $_.Id })) {
+            $selectedOptional += @{ Name = $device.Info.ToolName; Id = $device.Info.ToolId }
+        }
+        if ($doVendorTool -and 'Apps' -in $SkipStep) {
+            Write-Warning "$($device.Info.ToolName) will not be installed because the Apps step is skipped."
+        }
+
+        Write-Host "`nOptional apps:  $(if ($selectedOptional.Count) { ($selectedOptional | ForEach-Object { $_.Name }) -join ', ' } else { 'None' })"
+        Write-Host "Taskbar pins:   $(if ($doTaskbar) { 'File Explorer, Firefox, PowerShell' } else { 'Not changed' })"
+        Write-Host "Start cleanup:  $doStart"
+        Write-Host "Privacy:        $doPrivacy"
+        Write-Host "Set time zone:  $doTimeZone"
+        Write-Host "Install M365:   $doOffice"
+        Write-Host "Disable SAC:    $doSac"
+        if ($device.Key) {
+            Write-Host "Manufacturer:   $($device.Info.Name) ($($device.Manufacturer) $($device.Model))"
+            Write-Host "Brand cleanup:  $doVendorBloat"
+            Write-Host "Driver tool:    $(if ($doVendorTool) { $device.Info.ToolName } else { 'False' })"
+            Write-Host "Driver updates: $(if ($doDrivers) { 'True (drivers and firmware)' } else { 'False' })"
+            Write-Host "BIOS update:    $(if ($doBios) { 'True (last step)' } else { 'False' })"
+        }
+        else {
+            Write-Host "Manufacturer:   $($device.Manufacturer) (no brand options)"
+        }
+        Write-Host "Remove McAfee:  $doMcAfee$(if ($doMcAfee -and $mcafeeClose) { ' (closing browsers)' })"
+        if ($doWin11Debloat -and $debloatOptions.Count -eq 0) {
+            Write-Host "`nWin11Debloat: no tweaks selected, so it won't run."
+            $doWin11Debloat = $false
+        }
+        Write-Host "Win11Debloat:   $doWin11Debloat$(if ($doWin11Debloat) { " ($($debloatOptions.Count) tweak(s))" })"
+        if ($SkipStep.Count) { Write-Host "Skipping:       $($SkipStep -join ', ')" }
+        $settings = [pscustomobject][ordered]@{
+            Vendor=$Vendor; DeviceKey=$device.Key; VendorScriptsFolder=$VendorScriptsFolder
+            AgentsFolder=$AgentsFolder; AgentsFolderGiven=$script:AgentsFolderGiven
+            LogFolder=$LogFolder; OfficeFolder=$OfficeFolder; OfficeConfigFile=$OfficeConfigFile
+            doVendorBloat=$doVendorBloat; doVendorTool=$doVendorTool; doDrivers=$doDrivers; doBios=$doBios
+            doMcAfee=$doMcAfee; mcafeeClose=$mcafeeClose; doWin11Debloat=$doWin11Debloat; debloatOptions=$debloatOptions
+            doSac=$doSac; doStart=$doStart; doPrivacy=$doPrivacy; doOffice=$doOffice; doTaskbar=$doTaskbar; doTimeZone=$doTimeZone
+            MaxUpdateCycles=$MaxUpdateCycles; SkipStep=@($SkipStep); AppsToRemove=@($AppsToRemove)
+            selectedOptional=@($selectedOptional | ForEach-Object { [pscustomobject]@{Name=$_.Name;Id=$_.Id} })
+        }
+        $work = @(Get-BBSelectedSteps $settings)
+        if (-not $work.Count) { throw 'Select at least one setup step.' }
+        $items = @(Get-BBPlan $work $settings $device)
+        $hash = Get-BBHash @($settings, $items, (Get-BBScriptVersion))
+        if ($PlanHash -and $hash -ne $PlanHash) { throw 'Setup choices or inventory changed. Scan and preview again before running.' }
+        if ($PlanOnly) {
+            Show-BBPlan $work $items
+            $message = "Preview ready. $($work.Count) selected steps. No changes made."
+            $outcome = 'Preview'
+            $code = 0
+        }
+        else { $script:Run = New-BBRun $settings $work $items }
+    }
+
+    if (-not $PlanOnly) {
+        [void][IO.Directory]::CreateDirectory($LogFolder)
+        $script:Run.LogPath = Join-Path $LogFolder ('BloatBlaster_{0}_{1:yyyyMMdd_HHmmss}_{2}.log' -f $env:COMPUTERNAME,(Get-Date),$SessionId.ToString('N').Substring(0,8))
+        Start-Transcript -LiteralPath $script:Run.LogPath | Out-Null
+        $transcribing = $true
+        $script:Run.Status='Running'
+        $script:Run.ReportPath=''
+        Save-BBRun $script:Run
+        Write-Host "Run $($script:Run.RunId) - $($work.Count) steps this pass."
+        Test-RunningAsConsoleUser
+        Invoke-BBWorkflow -Run $script:Run -Work $work -Device $device
+        $script:Run.Device = Get-BBDeviceInfo
+        if ($script:Run.CheckProtection -and -not $script:Run.RebootRequired) {
+            if ($script:Run.Device.BitLocker -eq 'Protection on') { $script:Run.CheckProtection = $false }
+            else {
+                if ($script:Run.Status -eq 'Completed') { $script:Run.Status = 'Attention' }
+                $script:Run.Message += ' Check BitLocker. Protection could not be confirmed after the firmware step.'
+            }
+        }
+        $reportFolder = Join-Path $LogFolder 'Reports'
+        $script:Run.ReportPath = Write-BBDeliveryReport -Run $script:Run -Folder $reportFolder
+        Save-BBRun $script:Run
+        $outcome=$script:Run.Status
+        $message=$script:Run.Message
+        $code = if ($script:Run.CanRetry) { 1 } elseif ($outcome -eq 'RebootRequired') { 3010 } elseif ($outcome -eq 'Stopped') { 2 } elseif ($outcome -eq 'Attention') { 3 } else { 0 }
+        Write-Section 'Summary'
+        if ($outcome -eq 'Completed') { Write-Host $message -ForegroundColor Green }
+        else { Write-Warning $message }
+        Write-Host "Report: $($script:Run.ReportPath)"
+        Write-Host "Log: $($script:Run.LogPath)"
     }
 }
 catch {
-    Set-Failure "Unexpected error: $($_.Exception.Message)"
+    $outcome='Failed'
+    $message=$_.Exception.Message
+    $code=1
+    Write-Warning "Setup stopped: $message"
+    Write-Verbose $_.ScriptStackTrace
 }
 finally {
-    Write-Section 'Summary'
-    if ($script:RebootRequired) {
-        Write-Warning 'A reboot is required. Run Windows Update again afterward to pick up any remaining updates.'
+    if ($transcribing) { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null }
+    if ($ownsLock) { $lock.ReleaseMutex() }
+    if ($lock) { $lock.Dispose() }
+    if (-not $PlanOnly -and [IO.File]::Exists($script:CancelPath)) {
+        Remove-Item -LiteralPath $script:CancelPath -Force -ErrorAction SilentlyContinue
     }
-    if ($script:ExitCode -eq 0) {
-        Write-Host 'Setup finished with no errors.' -ForegroundColor Green
-    }
-    else {
-        Write-Warning 'Setup finished with errors. Review the warnings above.'
-    }
-    Write-Host "Log: $logFile"
-    Stop-Transcript | Out-Null
+    Write-BBResult -Id $SessionId -Status $outcome -Message $message -Run $script:Run -Hash $hash
 }
-
-exit $script:ExitCode
+exit $code
 
 #endregion
