@@ -3,9 +3,11 @@
 A Windows setup tool for technicians who prepare PCs for delivery. Preview changes, install applications, remove unwanted software and hand over a setup report.
 
 [![Latest release](https://img.shields.io/github/v/release/gavinforsberg/BloatBlaster)](https://github.com/gavinforsberg/BloatBlaster/releases/latest)
-[![Desktop](https://github.com/gavinforsberg/BloatBlaster/actions/workflows/build.yml/badge.svg)](https://github.com/gavinforsberg/BloatBlaster/actions/workflows/build.yml)
+[![Build and tests](https://github.com/gavinforsberg/BloatBlaster/actions/workflows/build.yml/badge.svg)](https://github.com/gavinforsberg/BloatBlaster/actions/workflows/build.yml)
 [![License](https://img.shields.io/badge/license-MIT-037c61)](LICENSE)
-[![Platform](https://img.shields.io/badge/desktop-Windows%20x64-3167ed)](docs/quickstart.md)
+[![Platforms](https://img.shields.io/badge/platform-Windows%20x64-3167ed)](#install)
+
+## Install
 
 | BloatBlaster 3.0.0 | Download | Installation |
 | --- | --- | --- |
@@ -71,8 +73,12 @@ Use 64-bit Windows PowerShell 5.1 with Pester installed. From a clean checkout, 
 
 Include the Windows build, BloatBlaster version, PC model and steps to reproduce the problem in [an issue](https://github.com/gavinforsberg/BloatBlaster/issues). Replace customer details with fictional examples. Leave serial numbers, recovery keys and private logs out of public issues.
 
-## License and acknowledgments
+## Acknowledgments
 
-BloatBlaster is available under the [MIT License](LICENSE). It uses [WinGet](https://github.com/microsoft/winget-cli) for application management. Windows setting mappings draw on [Win11Debloat](https://github.com/Raphire/Win11Debloat). The native implementation runs entirely inside BloatBlaster. See [third-party notices](THIRD_PARTY_NOTICES.md).
+BloatBlaster uses [WinGet](https://github.com/microsoft/winget-cli) for application management. Windows setting mappings draw on [Win11Debloat](https://github.com/Raphire/Win11Debloat). The native implementation runs entirely inside BloatBlaster. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
 [Privacy](PRIVACY.md) · [Security and vulnerability reporting](SECURITY.md)
+
+## License
+
+BloatBlaster is available under the [MIT License](LICENSE).
