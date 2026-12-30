@@ -160,7 +160,10 @@ function Get-BBPlanItems {
             }
             New-BBItem $Key 'Upgrade' 'All eligible installed WinGet applications, including those outside the selected list'
         }
-        'Drivers' { New-BBItem $Key 'Scan at execution' "$($Device.Info.ToolName) drivers and firmware. No BIOS." }
+        'Drivers' {
+            $scope = switch ($Settings.UpdateScope) { Drivers { 'drivers only' } Firmware { 'firmware only' } default { 'drivers and firmware' } }
+            New-BBItem $Key 'Scan at execution' "$($Device.Info.ToolName) $scope. No BIOS."
+        }
         'Power' { New-BBItem $Key 'Set' 'High performance when available, AC sleep and display off disabled, 30 minutes on battery, lid and power buttons, Fast Startup off' }
         'Startup' {
             foreach ($src in 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') {

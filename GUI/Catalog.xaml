@@ -1,0 +1,192 @@
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      TextElement.Foreground="{DynamicResource Ink}" UseLayoutRounding="True">
+  <Grid.Resources>
+    <Style x:Key="Detail" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource Muted}"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+    </Style>
+    <Style x:Key="CatalogChoice" TargetType="CheckBox">
+      <Setter Property="HorizontalAlignment" Value="Stretch"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Background" Value="{DynamicResource Surface}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <Border x:Name="Body" Background="{TemplateBinding Background}" Padding="12,9"
+                    BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="28"/>
+                  <ColumnDefinition Width="44"/>
+                  <ColumnDefinition Width="2.1*"/>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="89"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <Border x:Name="Box" Width="17" Height="17" HorizontalAlignment="Left" CornerRadius="4"
+                        Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Muted}" BorderThickness="1">
+                  <Path x:Name="Tick" Visibility="Hidden" Data="M1 5 L4 8 L10 1" StrokeThickness="1.7" Stroke="White"
+                        StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
+                <Border Grid.Column="1" Width="34" Height="34" HorizontalAlignment="Left" CornerRadius="9"
+                        Background="{Binding IconColor}">
+                  <Path Data="{Binding Icon}" Stroke="White" StrokeThickness="1.55" StrokeLineJoin="Round"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                        HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
+                <StackPanel Grid.Column="2" Margin="0,0,8,0" VerticalAlignment="Center">
+                  <TextBlock Text="{Binding Name}" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"
+                             FontSize="14" TextTrimming="CharacterEllipsis"/>
+                  <TextBlock Text="{Binding Subtitle}" Style="{StaticResource Detail}"/>
+                </StackPanel>
+                <StackPanel Grid.Column="3" Margin="0,0,6,0" VerticalAlignment="Center">
+                  <TextBlock x:Name="Status" Text="{Binding Status}" Foreground="{DynamicResource Muted}"
+                             FontSize="13" TextTrimming="CharacterEllipsis"/>
+                  <TextBlock Text="{Binding Scope}" Visibility="{Binding BloatDetails}" Style="{StaticResource Detail}"/>
+                </StackPanel>
+                <StackPanel Grid.Column="4" Margin="0,0,4,0" VerticalAlignment="Center">
+                  <TextBlock x:Name="Value" Text="{Binding Value}" Foreground="{DynamicResource Ink}"
+                             FontSize="13" TextTrimming="CharacterEllipsis"/>
+                  <TextBlock Text="{Binding Size}" Visibility="{Binding BloatDetails}" Style="{StaticResource Detail}"/>
+                </StackPanel>
+                <Border Grid.Column="5" x:Name="ActionBadge" CornerRadius="10" Padding="6,4" VerticalAlignment="Center"
+                        Background="{DynamicResource Base}">
+                  <TextBlock x:Name="Action" Text="{Binding IfOff}" FontWeight="SemiBold" FontSize="12"
+                             Foreground="{DynamicResource Muted}" HorizontalAlignment="Center"/>
+                </Border>
+                <TextBlock Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="4" Text="{Binding Reason}" Margin="0,5,4,0"
+                           TextWrapping="Wrap" Visibility="{Binding BloatDetails}" Style="{StaticResource Detail}"/>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Body" Property="Background" Value="{DynamicResource Base}"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Body" Property="Background" Value="{DynamicResource AccentSoft}"/>
+                <Setter TargetName="Body" Property="BorderBrush" Value="{DynamicResource Accent}"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource Accent}"/>
+                <Setter TargetName="Box" Property="Background" Value="{DynamicResource Accent}"/>
+                <Setter TargetName="Tick" Property="Visibility" Value="Visible"/>
+                <Setter TargetName="Action" Property="Text" Value="{Binding IfOn}"/>
+                <Setter TargetName="Action" Property="Foreground" Value="{DynamicResource Accent}"/>
+                <Setter TargetName="ActionBadge" Property="Background" Value="{DynamicResource AccentSoft}"/>
+              </Trigger>
+              <DataTrigger Binding="{Binding Present}" Value="True">
+                <Setter TargetName="Status" Property="Foreground" Value="{DynamicResource Good}"/>
+              </DataTrigger>
+              <DataTrigger Binding="{Binding Caution}" Value="True">
+                <Setter TargetName="Value" Property="Foreground" Value="{DynamicResource Warn}"/>
+              </DataTrigger>
+              <DataTrigger Binding="{Binding Required}" Value="True">
+                <Setter Property="Cursor" Value="Arrow"/>
+                <Setter TargetName="Box" Property="Background" Value="{DynamicResource Muted}"/>
+                <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource Muted}"/>
+                <Setter TargetName="Action" Property="Foreground" Value="{DynamicResource Muted}"/>
+                <Setter TargetName="ActionBadge" Property="Background" Value="{DynamicResource Base}"/>
+              </DataTrigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Grid.Resources>
+  <Grid.RowDefinitions>
+    <RowDefinition Height="Auto"/>
+    <RowDefinition Height="Auto"/>
+    <RowDefinition Height="*"/>
+    <RowDefinition Height="Auto"/>
+  </Grid.RowDefinitions>
+
+  <Grid>
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="Auto"/>
+    </Grid.ColumnDefinitions>
+    <Grid>
+      <TextBox x:Name="Search" Style="{DynamicResource Field}" Padding="31,6,6,6"
+               AutomationProperties.Name="Find by name or package ID" ToolTip="Search names or exact package IDs (Ctrl+F)"/>
+      <Path HorizontalAlignment="Left" VerticalAlignment="Center" IsHitTestVisible="False" Margin="10,0"
+            Data="M1 6 A5 5 0 1 1 11 6 A5 5 0 1 1 1 6 M10 10 L14 14"
+            Stroke="{DynamicResource Muted}" StrokeThickness="1.5"/>
+      <TextBlock x:Name="Hint" Margin="33,0,6,0" Text="Search names or IDs" IsHitTestVisible="False" Style="{StaticResource Detail}"/>
+    </Grid>
+    <ComboBox Grid.Column="1" x:Name="Category" Width="156" Margin="8,0,0,0"
+              VerticalContentAlignment="Center" AutomationProperties.Name="Filter category"/>
+    <CheckBox Grid.Column="2" x:Name="SelectedOnly" VerticalAlignment="Center" Margin="14,0"
+              Content="Selected only" Foreground="{DynamicResource Ink}"/>
+    <Button Grid.Column="3" x:Name="Scan" Style="{DynamicResource ActionButton}" Padding="10,5" MinWidth="86"
+            ToolTip="Refresh the read-only app and package inventories">
+      <StackPanel Orientation="Horizontal">
+        <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5"
+              Data="M14 7 A6 6 0 1 1 12 3 M8 3 L13 3 L13 -2" VerticalAlignment="Center" Margin="0,0,7,0"/>
+        <TextBlock x:Name="ScanLabel" Text="Scan" VerticalAlignment="Center"/>
+      </StackPanel>
+    </Button>
+  </Grid>
+  <DockPanel Grid.Row="1" Margin="0,10">
+    <Button x:Name="SelectAll" DockPanel.Dock="Right" Style="{DynamicResource ActionButton}" Padding="10,4"
+            Content="Select visible" ToolTip="Select all editable matches in the current category and search"/>
+    <Button x:Name="Clear" DockPanel.Dock="Right" Style="{DynamicResource ActionButton}" Padding="10,4"
+            Margin="0,0,6,0" Content="Clear visible" ToolTip="Clear only editable items matching the filters"/>
+    <CheckBox x:Name="DetectedOnly" Margin="0,0,12,0" Content="Detected only" DockPanel.Dock="Right"
+              Foreground="{DynamicResource Ink}" VerticalAlignment="Center" Visibility="Collapsed"/>
+    <TextBlock x:Name="Count" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+               Foreground="{DynamicResource Ink}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+  </DockPanel>
+
+  <Border Grid.Row="2" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}"
+          CornerRadius="10" BorderThickness="1">
+    <Grid>
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+      </Grid.RowDefinitions>
+      <Grid Margin="12,8,29,8">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="72"/>
+          <ColumnDefinition Width="2.1*"/>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="89"/>
+        </Grid.ColumnDefinitions>
+        <TextBlock Grid.Column="1" x:Name="AppHead" Text="Application" Style="{StaticResource Detail}"/>
+        <TextBlock Grid.Column="2" x:Name="StatusHead" Text="Installed" Style="{StaticResource Detail}"/>
+        <TextBlock Grid.Column="3" x:Name="ValueHead" Text="Available" Style="{StaticResource Detail}"/>
+        <TextBlock Grid.Column="4" HorizontalAlignment="Center" Text="Action" Style="{StaticResource Detail}"/>
+      </Grid>
+      <ScrollViewer Grid.Row="1" x:Name="Scroll" VerticalScrollBarVisibility="Visible" HorizontalScrollBarVisibility="Disabled"
+                    Focusable="False" PanningMode="VerticalOnly">
+        <ItemsControl x:Name="Rows" HorizontalContentAlignment="Stretch">
+          <ItemsControl.ItemTemplate>
+            <DataTemplate>
+              <CheckBox Style="{StaticResource CatalogChoice}" ToolTip="{Binding Tip}" ToolTipService.ShowOnDisabled="True"
+                        AutomationProperties.Name="{Binding Tip}" IsEnabled="{Binding Editable}"
+                        IsChecked="{Binding Item.IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </ScrollViewer>
+      <StackPanel x:Name="Empty" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed">
+        <TextBlock x:Name="EmptyText" Text="No matches" Foreground="{DynamicResource Muted}" HorizontalAlignment="Center"/>
+        <Button x:Name="Reset" Style="{DynamicResource ActionButton}" Content="Clear filters" Padding="10,4" Margin="0,7,0,0"/>
+      </StackPanel>
+    </Grid>
+  </Border>
+
+  <StackPanel Grid.Row="3" Margin="0,8,0,0">
+    <TextBlock x:Name="Status" Style="{StaticResource Detail}" TextWrapping="Wrap"/>
+    <TextBlock x:Name="Note" Style="{StaticResource Detail}" TextWrapping="Wrap" Margin="0,2,0,0"/>
+  </StackPanel>
+</Grid>

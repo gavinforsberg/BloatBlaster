@@ -127,6 +127,8 @@ param (
     # (also installs the tool): HP Image Assistant, Dell Command Update or Lenovo System Update.
     # BIOS updates are separate (-InstallBiosUpdate).
     [switch]$InstallDriverUpdates,
+    [ValidateSet('DriversAndFirmware', 'Drivers', 'Firmware')]
+    [string]$UpdateScope = 'DriversAndFirmware',
 
     # Installs BIOS updates with the brand's tool as the last step of setup (also installs the tool).
     # Needs AC power. BitLocker is suspended until the next restart. Lenovo System Update shows a
@@ -495,7 +497,7 @@ function Install-WingetPackage {
 
     if (Test-WingetInstalled -PackageId $Id) {
         Write-Host '  Already installed - skipping.' -ForegroundColor DarkGray
-        return
+        return 'Present'
     }
 
     $wingetArgs = @(
@@ -507,9 +509,9 @@ function Install-WingetPackage {
     Invoke-WinGet -Arguments $wingetArgs | Out-Host
 
     switch ($LASTEXITCODE) {
-        0                         { Write-Host "  Installed $Name." -ForegroundColor Green }
-        $WINGET_ALREADY_INSTALLED { Write-Host '  Already installed.' -ForegroundColor DarkGray }
-        default                   { Set-Failure "$Name install returned exit code $LASTEXITCODE." }
+        0                         { Write-Host "  Installed $Name." -ForegroundColor Green; return 'Installed' }
+        $WINGET_ALREADY_INSTALLED { Write-Host '  Already installed.' -ForegroundColor DarkGray; return 'Present' }
+        default                   { Set-Failure "$Name install returned exit code $LASTEXITCODE."; return 'Failed' }
     }
 }
 
@@ -526,11 +528,18 @@ function Install-Application {
         return
     }
 
-    foreach ($app in @($Required) + @($Optional)) {
-        if (-not $app) { continue }
-        Install-WingetPackage -Name $app.Name -Id $app.Id -Force:([bool]$app.Force)
+    $apps = @((@($Required) + @($Optional)) | Where-Object { $_ })
+    $installed = @{}
+    $index = 0
+    foreach ($app in $apps) {
+        $index++
+        Write-BBProgress Item "Installing or checking $($app.Name)" $index $apps.Count
+        $action = Install-WingetPackage -Name $app.Name -Id $app.Id -Force:([bool]$app.Force)
+        if ($action -eq 'Installed') { $installed[$app.Id] = $true }
+        if ($action -eq 'Present') { Add-BBDetail "$($app.Name) was already installed." }
     }
 
+    Write-BBProgress Item 'Upgrading installed applications'
     Write-Host "`nUpgrading installed applications..." -ForegroundColor Cyan
     Invoke-WinGet -Arguments @('upgrade', '--all', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') | Out-Host
 
@@ -540,9 +549,14 @@ function Install-Application {
     else {
         Set-Failure "winget upgrade returned exit code $LASTEXITCODE (one or more upgrades failed)."
     }
-    foreach ($app in @($Required) + @($Optional)) {
-        if ($app -and -not (Test-WingetInstalled -PackageId $app.Id -Record -Name $app.Name)) {
+    $index = 0
+    foreach ($app in $apps) {
+        $index++
+        Write-BBProgress Item "Verifying $($app.Name)" $index $apps.Count
+        if (-not (Test-WingetInstalled -PackageId $app.Id -Record -Name $app.Name)) {
             Set-Failure "Could not confirm installation of $($app.Name)."
+        } elseif ($installed[$app.Id] -and $app.Id -notin $script:Run.Metrics.InstalledIds) {
+            $script:Run.Metrics.InstalledIds += $app.Id
         }
     }
 }
@@ -567,6 +581,7 @@ function Invoke-WindowsUpdate {
     $upToDate = $false
     $interactive = @()
     for ($cycle = 1; $cycle -le $MaxCycles; $cycle++) {
+        Write-BBProgress Item "Checking for Windows updates (cycle $cycle of $MaxCycles)"
         Write-Host "`n--- Update cycle $cycle of $MaxCycles ---"
         Write-Host 'Searching for updates...'
 
@@ -598,6 +613,7 @@ function Invoke-WindowsUpdate {
 
         if ($toInstall.Count -eq 0) { $upToDate = $true; break }
 
+        Write-BBProgress Item "Downloading $($toInstall.Count) Windows update(s)"
         Write-Host "Downloading $($toInstall.Count) update(s)..."
         try {
             $downloader = $session.CreateUpdateDownloader()
@@ -615,6 +631,7 @@ function Invoke-WindowsUpdate {
         if ($ready.Count -eq 0) { Set-Failure 'No updates downloaded successfully.'; return }
         if ($ready.Count -lt $toInstall.Count) { Write-Warning 'Some downloads are incomplete. Check Windows Update after setup.' }
 
+        Write-BBProgress Item "Installing $($ready.Count) Windows update(s)"
         Write-Host "Installing $($ready.Count) update(s)..."
         try {
             $installer = $session.CreateUpdateInstaller()
@@ -701,7 +718,10 @@ function Remove-Bloatware {
     $results   = New-Object System.Collections.Generic.List[object]
     $attempted = New-Object System.Collections.Generic.List[string]
 
+    $index = 0
     foreach ($name in $targets) {
+        $index++
+        Write-BBProgress Item "Checking removal of $name" $index $targets.Count
         $installed   = @($installedAll   | Where-Object { $_.Name -eq $name })
         $provisioned = @($provisionedAll | Where-Object { $_.DisplayName -eq $name })
 
@@ -759,6 +779,7 @@ function Remove-Bloatware {
 
     # Verify once for everything that was removed without errors
     if ($attempted.Count -gt 0) {
+        Write-BBProgress Item 'Verifying app removals'
         try {
             $installedNow   = @(Get-AppxPackage -AllUsers -PackageTypeFilter Main, Bundle, Framework -ErrorAction Stop)
             $provisionedNow = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
@@ -775,6 +796,9 @@ function Remove-Bloatware {
                 }
                 else {
                     $results.Add([pscustomobject]@{ App = $name; Status = 'Removed and verified' })
+                    if ($name -notin $script:Run.Metrics.RemovedNames) {
+                        $script:Run.Metrics.RemovedNames += $name
+                    }
                 }
             }
         }
@@ -784,6 +808,7 @@ function Remove-Bloatware {
         }
     }
 
+    Write-BBProgress Item 'Removing promotional shortcuts'
     Remove-DropboxPromotion
     Remove-StartMenuPromo
 
@@ -1577,42 +1602,7 @@ $DcuExitCodes = @{
     3005 = 'Dell Command Update is installing pending updates.'
 }
 
-# First existing, validly signed exe from the list
-function Find-SignedExe {
-    param([string[]]$Candidates, [string]$SignerPattern)
-    foreach ($exe in ($Candidates | Where-Object { $_ } | Select-Object -Unique)) {
-        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
-        $sig = Get-AuthenticodeSignature -LiteralPath $exe
-        if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match $SignerPattern) { return $exe }
-        Write-Warning "  Skipping $exe (signature not valid or not from $SignerPattern)."
-    }
-    $null
-}
-
-# HPImageAssistant.exe. The winget package extracts to C:\SWSetup\HPImageAssistant.
-function Find-HPImageAssistant {
-    param([string]$Root = 'C:\SWSetup', [string]$SignerPattern = 'HP Inc')
-    $candidates = @(Join-Path $Root 'HPImageAssistant\HPImageAssistant.exe')
-    if ([IO.Directory]::Exists($Root)) {
-        $candidates += @(Get-ChildItem -LiteralPath $Root -Filter 'HPImageAssistant.exe' -Recurse -Depth 2 -File -ErrorAction SilentlyContinue |
-                         ForEach-Object { $_.FullName })
-    }
-    Find-SignedExe -Candidates $candidates -SignerPattern $SignerPattern
-}
-
-function Find-DellCommandUpdate {
-    param([string]$SignerPattern = 'Dell')
-    Find-SignedExe -SignerPattern $SignerPattern -Candidates @(
-        (Join-Path $env:ProgramFiles 'Dell\CommandUpdate\dcu-cli.exe'),
-        $(if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} 'Dell\CommandUpdate\dcu-cli.exe' }))
-}
-
-function Find-LenovoSystemUpdate {
-    param([string]$SignerPattern = 'Lenovo')
-    Find-SignedExe -SignerPattern $SignerPattern -Candidates @(
-        $(if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} 'Lenovo\System Update\tvsu.exe' }),
-        (Join-Path $env:ProgramFiles 'Lenovo\System Update\tvsu.exe'))
-}
+. (Join-Path $PSScriptRoot 'Lib\VendorTools.ps1')
 
 # Starts an update tool and waits. Returns the process, or $null if it couldn't start or timed out
 # (a timed-out tool is left running: stopping an update mid-way isn't safe).
@@ -1661,7 +1651,7 @@ function Suspend-BitLockerOnce {
 # ---- HP ----
 function Invoke-HPImageAssistant {
     param(
-        [ValidateSet('Drivers,Firmware', 'BIOS')][string]$Category,
+        [ValidateSet('Drivers,Firmware', 'Drivers', 'Firmware', 'BIOS')][string]$Category,
         [string]$Exe = (Find-HPImageAssistant),
         [string]$ReportFolder = (Join-Path $LogFolder $(if ($Category -eq 'BIOS') { 'HPIA_BIOS' } else { 'HPIA' })),
         [string]$DownloadFolder = 'C:\SWSetup\HPIA_Downloads',
@@ -1700,7 +1690,7 @@ function Invoke-HPImageAssistant {
 # ---- Dell ----
 function Invoke-DellCommandUpdate {
     param(
-        [ValidateSet('driver,firmware', 'bios')][string]$UpdateType,
+        [ValidateSet('driver,firmware', 'driver', 'firmware', 'bios')][string]$UpdateType,
         [string]$Exe = (Find-DellCommandUpdate),
         [string]$LogFile = (Join-Path $LogFolder $(if ($UpdateType -eq 'bios') { 'DellCommandUpdate_BIOS.log' } else { 'DellCommandUpdate_Drivers.log' })),
         [double]$TimeoutMinutes = 90
@@ -1738,6 +1728,8 @@ function Invoke-DellCommandUpdate {
 function Invoke-LenovoSystemUpdate {
     param(
         [ValidateSet('Drivers', 'BIOS')][string]$Kind,
+        [ValidateSet('DriversAndFirmware', 'Drivers', 'Firmware')][string]$Scope = 'DriversAndFirmware',
+        [switch]$IncludeFirmware,
         [string]$Exe = (Find-LenovoSystemUpdate),
         [string]$PolicyRoot = 'HKLM:\SOFTWARE\Policies',
         [double]$TimeoutMinutes = 90,
@@ -1752,12 +1744,14 @@ function Invoke-LenovoSystemUpdate {
     # Package types: 2 = driver, 3 = BIOS, 4 = firmware. Reboot types: 3 = needs a restart
     # (held off by -noreboot); 1, 4, 5 = the update or System Update restarts the PC itself (BIOS and
     # most firmware are type 5: a prompt and a forced restart within 5 minutes). Drivers pass
-    # takes only updates that don't force a restart; the BIOS pass takes the rest.
+    # takes only updates that don't force a restart. Never add firmware to a BIOS-only pass.
     $cmdLine = if ($Kind -eq 'BIOS') {
-        '/CM -search A -action INSTALL -packagetypes 3,4 -includerebootpackages 1,3,4,5 -noicon -nolicense'
+        $types = if ($IncludeFirmware) { '3,4' } else { '3' }
+        "/CM -search A -action INSTALL -packagetypes $types -includerebootpackages 1,3,4,5 -noicon -nolicense"
     }
     else {
-        '/CM -search A -action INSTALL -packagetypes 2,4 -includerebootpackages 3 -noreboot -noicon -nolicense'
+        $types = switch ($Scope) { Drivers { '2' } Firmware { '4' } default { '2,4' } }
+        "/CM -search A -action INSTALL -packagetypes $types -includerebootpackages 3 -noreboot -noicon -nolicense"
     }
 
     # Create only missing keys and restore the one policy value we change
@@ -1806,15 +1800,21 @@ function Invoke-LenovoSystemUpdate {
 
 # Drivers + firmware (after the apps step)
 function Invoke-DriverUpdate {
-    param($Device)
+    param($Device, [ValidateSet('DriversAndFirmware','Drivers','Firmware')][string]$Scope = 'DriversAndFirmware')
 
-    Write-Section "Driver and firmware updates ($($Device.Info.Name))"
+    Write-Section "Driver and firmware updates ($($Device.Info.Name) / $Scope)"
+    if ($Scope -ne 'Drivers' -and -not (Test-BBAcPower)) {
+        Set-Failure 'Firmware deferred. Connect AC power and verify power status.'
+        return
+    }
+    $hp = switch ($Scope) { Drivers { 'Drivers' } Firmware { 'Firmware' } default { 'Drivers,Firmware' } }
+    $dell = switch ($Scope) { Drivers { 'driver' } Firmware { 'firmware' } default { 'driver,firmware' } }
     switch ($Device.Info.Drivers) {
-        'HPIA'  { Invoke-HPImageAssistant -Category 'Drivers,Firmware' }
-        'DCU'   { Invoke-DellCommandUpdate -UpdateType 'driver,firmware' }
+        'HPIA'  { Invoke-HPImageAssistant -Category $hp }
+        'DCU'   { Invoke-DellCommandUpdate -UpdateType $dell }
         'LSU'   {
-            Write-Host '  Firmware that forces a restart is left for the BIOS update option.'
-            Invoke-LenovoSystemUpdate -Kind 'Drivers'
+            if ($Scope -ne 'Drivers') { Write-Host '  Firmware that forces a restart requires the BIOS option as well.' }
+            Invoke-LenovoSystemUpdate -Kind 'Drivers' -Scope $Scope
         }
         default { Write-Warning "  Silent driver updates aren't set up for $($Device.Info.Name). Run $($Device.Info.ToolName) by hand." }
     }
@@ -1822,7 +1822,7 @@ function Invoke-DriverUpdate {
 
 # BIOS (last step of setup)
 function Invoke-BiosUpdate {
-    param($Device)
+    param($Device, [switch]$IncludeFirmware)
 
     Write-Section "BIOS update ($($Device.Info.Name))"
     if (-not $Device.Info.Drivers) {
@@ -1853,7 +1853,7 @@ function Invoke-BiosUpdate {
             'DCU'  { Invoke-DellCommandUpdate -UpdateType 'bios' -Exe $tool }
             'LSU'  {
                 Write-Warning 'Lenovo System Update may restart the PC within 5 minutes.'
-                Invoke-LenovoSystemUpdate -Kind 'BIOS' -Exe $tool
+                Invoke-LenovoSystemUpdate -Kind 'BIOS' -Exe $tool -IncludeFirmware:$IncludeFirmware
             }
         }
     } finally {
@@ -2225,6 +2225,10 @@ function Invoke-DiskCleanup {
     }
     catch { Write-Host '  Recycle Bin already empty.' -ForegroundColor DarkGray }
 
+    # Count only the measured decrease in temp and error-report files. Free
+    # space on the system drive can change independently of this deployment.
+    $script:Run.Metrics.FreedBytes = [long]$script:Run.Metrics.FreedBytes + $total
+    Write-BBProgress Item 'Cleaning Windows Update components'
     Invoke-ComponentCleanup -TimeoutMinutes $DismTimeoutMinutes
 
     $drive = Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':')) -ErrorAction SilentlyContinue
@@ -2366,7 +2370,10 @@ function Install-Agent {
         return
     }
 
+    $index = 0
     foreach ($msi in $msiFiles) {
+        $index++
+        Write-BBProgress Item "Installing or checking $($msi.Name)" $index $msiFiles.Count
         $approved = @($script:AgentPlan | Where-Object { $_.Target -eq $msi.FullName })
         if ($approved.Count -ne 1 -or (Get-FileHash -LiteralPath $msi.FullName -Algorithm SHA256).Hash -ne $approved[0].Identity) {
             Set-Failure "Installer changed since inventory: $($msi.Name). Start a new preview."
@@ -2423,11 +2430,13 @@ function Install-Office {
     # A separate download step is only needed when the XML installs from a local SourcePath
     $config = [xml](Get-Content -Path $xmlFile -Raw)
     if ($config.Configuration.Add.SourcePath) {
+        Write-BBProgress Item 'Downloading Microsoft 365'
         Write-Host 'Downloading Office source files...'
         $proc = Start-Process -FilePath $setupExe -ArgumentList "/download `"$xmlFile`"" -WorkingDirectory $Folder -Wait -PassThru -NoNewWindow
         if ($proc.ExitCode -ne 0) { Set-Failure "Office download failed with exit code $($proc.ExitCode)."; return }
     }
 
+    Write-BBProgress Item 'Installing Microsoft 365'
     Write-Host 'Installing Microsoft 365...'
     $proc = Start-Process -FilePath $setupExe -ArgumentList "/configure `"$xmlFile`"" -WorkingDirectory $Folder -Wait -PassThru -NoNewWindow
     if ($proc.ExitCode -eq 0) {
@@ -2446,6 +2455,7 @@ function Install-Office {
 #region ---------- Main ----------
 
 $script:Run = $null
+$script:ProgressSession = if ($PSBoundParameters.ContainsKey('SessionId')) { $SessionId.ToString('D') }
 $transcribing = $false
 $lock = $null
 $ownsLock = $false
@@ -2551,7 +2561,7 @@ try {
                     $doVendorTool = Read-YesNo "Install $($info.ToolName)?"
                 }
                 if (-not $doDrivers -and $info.Drivers) {
-                    $doDrivers = Read-YesNo "Install $($info.Name) driver and firmware updates silently with $($info.ToolName)? (BIOS not included)"
+                    $doDrivers = Read-YesNo "Install $($info.Name) $UpdateScope updates silently with $($info.ToolName)? (BIOS not included)"
                 }
                 if (-not $doBios -and $info.Drivers) {
                     $restart = if ($info.Drivers -eq 'LSU') { 'Lenovo System Update restarts the PC within 5 minutes' } else { 'it finishes on the next restart' }
@@ -2623,13 +2633,17 @@ try {
             Write-Host "Manufacturer:   $($device.Info.Name) ($($device.Manufacturer) $($device.Model))"
             Write-Host "Brand cleanup:  $doVendorBloat"
             Write-Host "Driver tool:    $(if ($doVendorTool) { $device.Info.ToolName } else { 'False' })"
-            Write-Host "Driver updates: $(if ($doDrivers) { 'True (drivers and firmware)' } else { 'False' })"
+            Write-Host "Driver updates: $(if ($doDrivers) { "True ($UpdateScope)" } else { 'False' })"
             Write-Host "BIOS update:    $(if ($doBios) { 'True (last step)' } else { 'False' })"
         }
         else {
             Write-Host "Manufacturer:   $($device.Manufacturer) (no brand options)"
         }
         Write-Host "Remove McAfee:  $doMcAfee$(if ($doMcAfee -and $mcafeeClose) { ' (closing browsers)' })"
+        # DisableCopilot in the bundled utility also uninstalls the Copilot AppX.
+        if ('Bloatware' -in $SkipStep -or 'Microsoft.Copilot' -notin $AppsToRemove) {
+            $debloatOptions = @($debloatOptions | Where-Object { $_ -ne 'DisableCopilot' })
+        }
         if ($doWin11Debloat -and $debloatOptions.Count -eq 0) {
             Write-Host "`nWin11Debloat: no tweaks selected, so it won't run."
             $doWin11Debloat = $false
@@ -2641,6 +2655,7 @@ try {
             AgentsFolder=$AgentsFolder; AgentsFolderGiven=$script:AgentsFolderGiven
             LogFolder=$LogFolder; OfficeFolder=$OfficeFolder; OfficeConfigFile=$OfficeConfigFile
             doVendorBloat=$doVendorBloat; doVendorTool=$doVendorTool; doDrivers=$doDrivers; doBios=$doBios
+            UpdateScope=$UpdateScope
             doMcAfee=$doMcAfee; mcafeeClose=$mcafeeClose; doWin11Debloat=$doWin11Debloat; debloatOptions=$debloatOptions
             doSac=$doSac; doStart=$doStart; doPrivacy=$doPrivacy; doOffice=$doOffice; doTaskbar=$doTaskbar; doTimeZone=$doTimeZone
             MaxUpdateCycles=$MaxUpdateCycles; SkipStep=@($SkipStep); AppsToRemove=@($AppsToRemove)
@@ -2666,11 +2681,13 @@ try {
         Start-Transcript -LiteralPath $script:Run.LogPath | Out-Null
         $transcribing = $true
         $script:Run.Status='Running'
+        $script:Run | Add-Member -NotePropertyName SessionId -NotePropertyValue $SessionId.ToString('D') -Force
         $script:Run.ReportPath=''
         Save-BBRun $script:Run
         Write-Host "Run $($script:Run.RunId) - $($work.Count) steps this pass."
         Test-RunningAsConsoleUser
         Invoke-BBWorkflow -Run $script:Run -Work $work -Device $device
+        Write-BBProgress Finalize 'Checking device status and writing the report'
         $script:Run.Device = Get-BBDeviceInfo
         if ($script:Run.CheckProtection -and -not $script:Run.RebootRequired) {
             if ($script:Run.Device.BitLocker -eq 'Protection on') { $script:Run.CheckProtection = $false }

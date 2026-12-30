@@ -1,4 +1,4 @@
-# BloatBlaster
+# BloatBlaster 2.5.0
 
 BloatBlaster prepares Windows PCs for delivery. A technician can preview changes, run selected
 steps, continue after a restart, and open a report showing what finished and what needs review.
@@ -10,25 +10,70 @@ setup. Keep the entire checkout together and use the same version until the run 
 
 ## Start with a preview
 
-1. Double-click `GUI\BloatBlaster_GUI.cmd` and accept the administrator prompt.
-2. Check **Device overview** for model, serial number, Windows build and activation, memory,
-   storage, battery health, TPM, Secure Boot, BitLocker and pending restart status. **Refresh**
-   reads current values. **Unknown** means a check could not confirm the value. On supported
-   brands **Warranty** opens the manufacturer's lookup form without sending the serial number.
-3. Choose **Steps**, **Optional apps**, **Bloatware** and **Win11Debloat** settings. On **Paths**,
-   check the source files, agent installers and log folder. Leave **Create restore point**
-   selected for a verified checkpoint before changes begin.
+1. Double-click `GUI\BloatBlaster_GUI.cmd` or the portable executable and accept the administrator prompt.
+2. Check **Dashboard** for hardware, Windows, licensing, power, internet and pending restart status.
+   Press **F5** for a fresh reading. **Unknown** means the check was inconclusive. Select the
+   copy buttons for the serial number, computer name or specifications. **Check warranty** opens
+   the manufacturer's lookup form without submitting the serial number.
+3. Choose **Setup steps**, **Applications**, **Bloatware** and **Windows tweaks**. Review optional
+   actions in **Driver center** and **Security**. In **Settings**, check the source files,
+   agent installers and log folder. Keep **Create restore point** selected for a verified
+   checkpoint before changes begin. **Select standard** only enables the standard steps.
 4. Click **Scan & Preview**. Review the proposed removals, preserved items, installer names,
    settings and any missing files. Preview leaves the saved run untouched. Windows Update,
    WinGet upgrades, vendor tools and browser cleanup determine some targets during execution.
 5. Click **Run setup** and check the confirmation. After a preview the GUI passes its plan hash
    to setup. If the selections or scanned inventory changed, scan again and review the new plan.
    Running directly without a preview builds a fresh plan.
-6. Watch **Activity**, then choose **Open report**. Check warnings, outstanding work and any
-   restart request before delivering the PC. **Open logs** opens the transcript when available.
+6. Watch **Deployment** for live progress, individual items and expandable details.
+   **Activity log** lets you filter warnings and errors, search text and copy visible lines.
+   Check the completion summary, delivery report, outstanding work and any restart request
+   before handing over the PC. Review the indicators even when the selected steps passed.
 
 **Starting a new setup replaces the saved run for this account on this PC.** Use the recovery
 buttons to finish an existing job. Previous reports remain in the reports folder.
+
+## Technician workspace
+
+- **Applications** shows required and optional apps with category icons. Filter or search by
+  name or package ID. **Select visible** acts on the filtered list. The background scan queries
+  the WinGet community source. Missing or truncated version information may appear as unknown.
+  The Apps step also upgrades eligible WinGet packages outside this list.
+- **Bloatware** puts detected packages first. Review scope, reason, risk and estimated size.
+  The size estimate depends on readable package files and can differ from disk space recovered.
+  Keeping Microsoft.Copilot or skipping Bloatware excludes Win11Debloat's DisableCopilot tweak.
+  The separate Startup step can still change Copilot policies.
+- **Security** shows Defender, firewall, activation, TPM, Secure Boot and encryption readings.
+  **Copy diagnostics** includes device identifiers and recent warnings and errors. Inspect
+  clipboard contents before sharing them.
+- **Deployment** estimates remaining time from completed steps in the last 12 reports, when
+  enough history exists. Installed and removed counts reflect verified new WinGet installs
+  and AppX removals. Space recovered covers measured cleanup files. An unavailable measurement
+  displays as `--`. **Reports** searches delivery files in the current log folder's
+  `Reports` subfolder and the last saved report's folder. Keep matching JSON and HTML files together.
+- **Settings** offers system, light and dark themes, optional tray minimization and desktop
+  notifications. Windows notification settings can suppress alerts. Click the tray icon to restore.
+  Window size, sidebar, appearance and notification preferences are stored in
+  `%LOCALAPPDATA%\BloatBlaster\window.json`. Setup choices stay separate. **Check GitHub**
+  compares the latest stable GitHub release, displays release notes and links to the release.
+  It never downloads or runs an installer.
+- **Ctrl+1** through **Ctrl+9** switch pages. **Ctrl+B** toggles navigation. **Ctrl+F** searches
+  the catalog, activity or reports. **Ctrl+P** previews. **Ctrl+Enter** requests setup confirmation.
+
+## Portable Windows executable
+
+Build from a trusted checkout in Windows PowerShell 5.1 with the .NET Framework 4.x compiler.
+
+```powershell
+.\Build\Build-Portable.ps1 -OutputPath ..\BloatBlaster-2.5.0.exe
+.\Tests\Portable.Smoke.ps1 -Executable ..\BloatBlaster-2.5.0.exe
+```
+
+The unsigned launcher requests elevation and stores its embedded runtime under
+`%ProgramData%\BloatBlaster-Portable\2.5.0-<digest>`. It verifies the bundled files on each
+launch. Keep using the same executable until any saved run is complete. Supply your own agent
+MSIs and Office files through Settings. The build excludes these files, logs and test data.
+Use `--extract-only <new-folder>` to inspect the package without starting setup or elevating.
 
 ## Stop, restart and continue
 
@@ -191,14 +236,20 @@ after the selected applications are verified absent. The GUI does not request it
 `-InstallVendorTool` adds the matching utility to the Apps step. `-InstallDriverUpdates`
 and `-InstallBiosUpdate` also request that utility. Keep Apps enabled unless the utility is
 already installed. Drivers and firmware run after Apps. BIOS runs last, after Office.
-BloatBlaster checks for a signed vendor tool and verified AC power before starting BIOS work.
+Use `-UpdateScope Drivers`, `-UpdateScope Firmware` or `-UpdateScope DriversAndFirmware`
+(the CLI default) with `-InstallDriverUpdates`. BIOS is a separate opt-in. In the GUI, review
+the dedicated confirmation before firmware or BIOS work, including when resuming or retrying.
+The optional **Scan for updates** queries the configured Windows Update service for driver
+offers and groups titles by likely type. It installs nothing. Availability and installation
+in the manufacturer tool depend on its own catalog at run time.
+BloatBlaster checks for a signed vendor tool and verified AC power before BIOS or firmware work.
 A pending Windows restart can defer BIOS until the next pass.
 
 | Brand | Utility | Behavior and logs |
 |---|---|---|
 | Dell | Dell Command Update | Uses `dcu-cli.exe` with automatic restart disabled. The BIOS pass requests Dell's BitLocker suspension. See `DellCommandUpdate_Drivers.log` and `DellCommandUpdate_BIOS.log`. |
 | HP | HP Image Assistant | Runs separate driver/firmware and BIOS categories. See `HPIA` and `HPIA_BIOS` under the log folder. Some consumer models are unsupported. |
-| Lenovo | Lenovo System Update | Temporarily sets the `AdminCommandLine` policy. Firmware that forces a restart goes with the BIOS pass. Check System Update's update history. |
+| Lenovo | Lenovo System Update | Temporarily sets the `AdminCommandLine` policy. Firmware that forces a restart requires both firmware and BIOS selections. Check System Update's update history. |
 
 For HP and Lenovo, setup checks BitLocker and, when protection is on, requests suspension for
 one restart and verifies it. It tries to restore protection immediately if no update was staged.
@@ -268,7 +319,14 @@ the bundle's own backup and settings files.
 ```text
 BloatBlaster.ps1                  Setup entry point and app catalogs
 GUI\BloatBlaster_GUI.cmd          Desktop launcher
-GUI\BloatBlaster_GUI.ps1          WPF controls and run monitor
+GUI\BloatBlaster_GUI.ps1          Main WPF entry point and workflow integration
+GUI\Shell.*                       Window layout, navigation and preferences
+GUI\Catalog*                      Application and removal catalogs
+GUI\Progress*                     Progress and delivery summary
+GUI\Inspection.ps1                Read-only device, driver and report queries
+GUI\Updates.ps1                   Version and GitHub release checks
+Build\                             Portable launcher, build and icon sources
+Lib\VendorTools.ps1               Signed vendor tool discovery
 GUI\Run-Setup.ps1                 Child process entry point for GUI selections
 Lib\Preview.ps1                   Read-only inventory and plan comparison
 Lib\RunState.ps1                  Saved progress and work selection

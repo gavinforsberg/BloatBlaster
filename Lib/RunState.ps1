@@ -113,6 +113,8 @@ function Get-BBSelectedSteps {
         Office='Microsoft 365'
         Bios='BIOS update'
     }
+    if ($Settings.UpdateScope -eq 'Drivers') { $catalog.Drivers = 'Driver updates' }
+    if ($Settings.UpdateScope -eq 'Firmware') { $catalog.Drivers = 'Firmware updates' }
     $choices = @{
         McAfee=$Settings.doMcAfee; VendorBloat=$Settings.doVendorBloat
         SmartAppControl=$Settings.doSac; Drivers=$Settings.doDrivers

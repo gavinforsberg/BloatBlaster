@@ -1,7 +1,29 @@
 # The GUI and CLI both use these step and checkpoint boundaries.
+function Write-BBProgress {
+    param(
+        [string]$Kind, [string]$Text, [int]$Index, [int]$Total,
+        $Step = $script:ActiveStep
+    )
+    # An explicit session is the GUI's opt-in to the line protocol. Never let a
+    # display/serialization failure affect checkpointing or the installer exit code.
+    if (-not $script:ProgressSession) { return }
+    try {
+        $payload = [ordered]@{
+            SessionId=$script:ProgressSession; Kind=$Kind; Key=[string]$Step.Key
+            Name=[string]$Step.Name; Status=[string]$Step.Status
+            Started=[string]$Step.Started; Finished=[string]$Step.Finished
+            Text=$Text; Index=$Index; Total=$Total
+        }
+        Write-Host ('BBPROGRESS ' + (ConvertTo-Json -InputObject $payload -Compress -ErrorAction Stop))
+    } catch { }
+}
+
 function Add-BBDetail {
     param([string]$Text)
-    if ($script:ActiveStep -and $Text) { $script:ActiveStep.Details += $Text }
+    if ($script:ActiveStep -and $Text) {
+        $script:ActiveStep.Details += $Text
+        Write-BBProgress Detail $Text
+    }
 }
 
 function Test-BBPinGeneration {
@@ -33,6 +55,7 @@ function New-BBRun {
         Status='Running'; Message='Setup started.'; RebootRequired=$false
         CanResume=$true; CanRetry=$false; ReportPath=''; LogPath=''
         UpdateReview=$false; PendingUpdate=''; ManualMcAfee=$false; CheckProtection=$false
+        Metrics=[pscustomobject]@{ InstalledIds=@(); RemovedNames=@(); FreedBytes=$null; StepSeconds=0.0 }
     }
 }
 
@@ -96,11 +119,19 @@ function Invoke-BBStepAction {
         }
         'Drivers' {
             if ($Run.UpdateReview) { throw 'An earlier update needs manual review. Check the vendor history first.' }
-            Invoke-DriverUpdate -Device $Device
+            $scope = if ($cfg.UpdateScope) { $cfg.UpdateScope } else { 'DriversAndFirmware' }
+            Invoke-DriverUpdate -Device $Device -Scope $scope
         }
         'Power' { Set-PowerSetting }
         'Startup' { Disable-StartupApp }
-        'Win11Debloat' { Invoke-Win11Debloat -Folder $cfg.VendorScriptsFolder -Options $cfg.debloatOptions }
+        'Win11Debloat' {
+            $tweaks = @($cfg.debloatOptions)
+            # Older checkpoints may predate the keep choice taking precedence.
+            if ('Bloatware' -in $cfg.SkipStep -or 'Microsoft.Copilot' -notin $cfg.AppsToRemove) {
+                $tweaks = @($tweaks | Where-Object { $_ -ne 'DisableCopilot' })
+            }
+            if ($tweaks.Count) { Invoke-Win11Debloat -Folder $cfg.VendorScriptsFolder -Options $tweaks }
+        }
         'StartMenu' { Set-StartMenuCleanup }
         'Privacy' { Set-PrivacySetting }
         'Taskbar' { Set-TaskbarLayout }
@@ -122,7 +153,8 @@ function Invoke-BBStepAction {
                 return
             }
             $script:BiosAttempted = $true
-            Invoke-BiosUpdate -Device $Device
+            $firmware = $cfg.doDrivers -and $cfg.UpdateScope -ne 'Drivers'
+            Invoke-BiosUpdate -Device $Device -IncludeFirmware:$firmware
         }
         default { throw "Unrecognized step $Key." }
     }
@@ -143,6 +175,8 @@ function Invoke-BBStep {
     $Step.Details=@()
     $Step.Warnings=@()
     Save-BBRun $Run
+    Write-BBProgress Step -Step $Step
+    $stepTimer = [Diagnostics.Stopwatch]::StartNew()
     try {
         # Escalate unexpected cmdlet errors only within this step. Vendor processes still have their own exit codes.
         & {
@@ -151,12 +185,14 @@ function Invoke-BBStep {
         } 3>&1 | ForEach-Object {
             if ($_ -is [Management.Automation.WarningRecord]) {
                 $Step.Warnings += $_.Message
+                Write-BBProgress Warning $_.Message -Step $Step
                 Write-Warning $_.Message
             } else { $_ | Out-Host }
         }
     } catch {
         $failure = "$($Step.Name): $($_.Exception.Message)"
         $Step.Warnings += $failure
+        Write-BBProgress Warning $failure -Step $Step
         Set-Failure $failure
     }
     if ($script:RebootRequired) { $Run.RebootRequired = $true }
@@ -180,8 +216,10 @@ function Invoke-BBStep {
     }
     if ($Step.Status -eq 'Failed' -and -not $Step.Message) { $Step.Message='Check the setup log.' }
     $Step.Finished=[DateTime]::Now.ToString('o')
+    $Run.Metrics.StepSeconds += $stepTimer.Elapsed.TotalSeconds
     $script:ActiveStep=$null
     Save-BBRun $Run
+    Write-BBProgress Step $Step.Message -Step $Step
 }
 
 function Invoke-BBWorkflow {
@@ -197,6 +235,7 @@ function Invoke-BBWorkflow {
         if ($step.Key -eq 'Bios' -and ($Run.UpdateReview -or ($Run.Steps | Where-Object { $_.Key -eq 'Drivers' -and $_.Status -eq 'Failed' }))) {
             $step.Status = 'Review'
             $step.Message = 'BIOS was not started. Review the previous update before scheduling a new BIOS pass.'
+            Write-BBProgress Step $step.Message -Step $step
             Write-Warning $step.Message
             continue
         }
@@ -207,7 +246,11 @@ function Invoke-BBWorkflow {
         if ($step.Key -eq 'RestorePoint' -and $step.Status -eq 'Failed') { break }
         if ($step.Key -eq 'WinGet' -and $step.Status -eq 'Failed') {
             $apps = $Run.Steps | Where-Object { $_.Key -eq 'Apps' -and $_.Status -eq 'Pending' }
-            if ($apps) { $apps.Status='Failed'; $apps.Message='WinGet preflight failed. Retry failed steps.' }
+            if ($apps) {
+                $apps.Status='Failed'
+                $apps.Message='WinGet preflight failed. Retry failed steps.'
+                Write-BBProgress Step $apps.Message -Step $apps
+            }
         }
     }
     if ($Run.ManualMcAfee -and -not ($stopped -or $Run.RebootRequired -or $Run.PendingUpdate)) {
@@ -231,7 +274,7 @@ function Invoke-BBWorkflow {
 function Write-BBResult {
     param([guid]$Id,[string]$Status,[string]$Message,$Run,[string]$Hash)
     $data = [ordered]@{
-        SessionId=$Id.ToString('D'); Status=$Status; Message=$Message
+        SessionId=$Id.ToString('D'); RunId=[string]$Run.RunId; Status=$Status; Message=$Message
         ReportPath=[string]$Run.ReportPath; LogPath=[string]$Run.LogPath
         CanResume=[bool]$Run.CanResume; CanRetry=[bool]$Run.CanRetry; PlanHash=$Hash
     }
