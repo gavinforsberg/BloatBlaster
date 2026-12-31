@@ -56,9 +56,10 @@ buttons to finish an existing job. Previous reports remain in the reports folder
 - **Settings** offers system, light and dark themes, optional tray minimization and desktop
   notifications. Windows notification settings can suppress alerts. Click the tray icon to restore.
   Window size, sidebar, appearance and notification preferences are stored in
-  `%LOCALAPPDATA%\BloatBlaster\window.json`. Setup choices stay separate. **Check GitHub**
-  compares the latest stable GitHub release, displays release notes and links to the release.
-  It never downloads or runs an installer.
+  `%LOCALAPPDATA%\BloatBlaster\window.json`. Setup choices stay separate. **Check for Updates**
+  checks GitHub for a newer stable release. In the portable app, confirm to download and
+  verify it. Exit the current app, then save a new copy for future launches. The previous
+  executable remains available. Source checkouts without the helper show a release link.
 - **Ctrl+1** through **Ctrl+9** switch pages. **Ctrl+B** toggles navigation. **Ctrl+F** searches
   the catalog, activity or reports. **Ctrl+P** previews. **Ctrl+Enter** requests setup confirmation.
 

@@ -25,16 +25,16 @@ The [Desktop workflow](../.github/workflows/build.yml) performs the same checks 
 The smoke check extracts into a fresh temporary directory, verifies embedded files against the checkout and checks that extraction refuses an existing destination. For manual inspection, pass `--extract-only <new-folder>` to the executable. This mode skips elevation and does not launch setup.
 
 The unsigned launcher requests elevation and stores its embedded runtime under
-`%ProgramData%\BloatBlaster-Portable\3.0.0-<digest>`. It verifies the bundled files on each
+`%ProgramData%\BloatBlaster-Portable\3.1.0-<digest>`. It verifies the bundled files on each
 launch. Keep using the same executable until any saved run is complete. Supply your own agent
 MSIs and Office files through Settings. The build excludes these files, logs and test data.
 
 ## Release checklist
 
-1. Update the version in `GUI\Updates.ps1`, download links, documentation and release notes. Run tests and package from the commit to be tagged.
+1. Update the version in `GUI\Updates.ps1` and `updates/app.json`, download links, documentation and release notes. Run tests and package from the commit to be tagged.
 2. Check the desktop views and a read-only preview on a disposable Windows installation. Test real vendor updates only on supported hardware.
-3. Create a draft release for the matching `v<version>` tag. Attach both files, verify their hashes and review the unsigned-app notice.
-4. Publish the stable release. Check the README links and use **Settings → Check GitHub** to verify version discovery.
+3. [Sign the update manifest](../updates/README.md) for the final binary. Attach the executable, checksum file and signed manifest to a draft release tagged `v<version>`. Verify the hashes and review the unsigned-app notice.
+4. Publish the stable release. Check the README links and use **Settings → Check for Updates** to verify version discovery.
 
 ## Repository layout
 

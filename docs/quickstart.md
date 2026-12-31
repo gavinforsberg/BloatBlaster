@@ -37,6 +37,6 @@ Open **Reports**, choose the run and review its HTML report. Look for warnings, 
 
 ## Update BloatBlaster
 
-Finish the current setup first. In **Settings**, choose **Check GitHub** to compare versions and read release notes. Open the [latest release](https://github.com/gavinforsberg/BloatBlaster/releases/latest), download the new executable and verify its checksum. No update installs automatically.
+Finish the current setup first. In **Settings**, choose **Check for Updates**. Confirm the download and wait for verification before exiting. Save the new portable app under a new filename and use it for future setups. If you use a source checkout, follow the [release link](https://github.com/gavinforsberg/BloatBlaster/releases/latest) and verify the checksum manually.
 
 The launcher stores its verified runtime under `%ProgramData%\BloatBlaster-Portable\`. Keep the same version and your installer files available until the run is complete. See the [technician guide](technician-guide.md) for command-line switches and detailed behavior.
