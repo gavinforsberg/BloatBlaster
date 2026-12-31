@@ -333,7 +333,13 @@ function Initialize-BBShell {
     })
     $ui.HistoryOpen.Add_Click({ Open-BBReport $ui.History.SelectedItem.Path })
     $ui.History.Add_MouseDoubleClick({ if ($ui.HistoryOpen.IsEnabled) { Open-BBReport $ui.History.SelectedItem.Path } })
-    $ui.CheckUpdate.Add_Click({ Start-BBLookup Update })
+    $ui.CheckUpdate.Add_Click({
+        if ($state.Running) { Show-Banner 'Finish setup before checking for updates.'; return }
+        $helper = Join-Path (Split-Path -Parent $PSScriptRoot) 'updates\BloatBlaster.Update.exe'
+        if (!(Test-Path -LiteralPath $helper)) { Start-BBLookup Update; return }
+        try { Start-Process -FilePath $helper -ArgumentList "$PID" -ErrorAction Stop }
+        catch { Show-Banner 'Could not open the updater. Check the portable release.' }
+    })
     $ui.ReleaseLink.Add_Click({
         if ($this.Tag -cmatch '^https://github\.com/gavinforsberg/BloatBlaster/releases(?:/tag/[A-Za-z0-9._-]+)?$') {
             try { Start-Process -FilePath $this.Tag } catch { Show-Banner $_.Exception.Message }

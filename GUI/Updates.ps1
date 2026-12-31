@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 # The GUI and portable launcher use the same release number. Loading this file is offline.
 function Get-BBVersion {
-    '3.0.0'
+    '3.1.0'
 }
 
 function ConvertTo-BBReleaseVersion {

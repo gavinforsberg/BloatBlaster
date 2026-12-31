@@ -12,6 +12,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'GUI\Updates.ps1')
 $version = Get-BBVersion
+& (Join-Path $root 'updates\release.ps1') Build
 $outputFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
 if ([IO.Path]::GetExtension($outputFile) -ne '.exe') { throw 'OutputPath must name an .exe file.' }
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -26,6 +27,7 @@ $files = foreach ($name in 'BloatBlaster.ps1','README.md','LICENSE','THIRD_PARTY
 $files += foreach ($name in 'quickstart.md','technician-guide.md','building.md','preview.png','driver-center.png') {
     Get-Item -LiteralPath (Join-Path $root "docs\$name")
 }
+$files += Get-Item -LiteralPath (Join-Path $root 'updates\BloatBlaster.Update.exe') -ErrorAction Stop
 $files += Get-ChildItem -LiteralPath (Join-Path $root 'GUI') -File |
     Where-Object { $_.Extension -in '.ps1','.cmd','.ico','.xaml','.png' }
 foreach ($area in 'Lib','Vendors') {

@@ -1032,14 +1032,14 @@
                 <StackPanel>
                   <DockPanel Margin="0,0,0,9">
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                      <Button x:Name="CheckUpdate" Style="{StaticResource ActionButton}" Content="Check GitHub" />
+                      <Button x:Name="CheckUpdate" Style="{StaticResource ActionButton}" Content="Check for Updates" />
                       <Button x:Name="ReleaseLink" Style="{StaticResource Quiet}" Content="Release page ↗" Visibility="Collapsed" Margin="8,0,0,0" />
                     </StackPanel>
                     <TextBlock FontFamily="Segoe MDL2 Assets" VerticalAlignment="Center" FontSize="17" Text="" Foreground="{DynamicResource Accent}" Margin="0,0,9,0" />
                     <TextBlock Style="{StaticResource Heading}" Text="BloatBlaster updates" VerticalAlignment="Center" />
                   </DockPanel>
                   <TextBlock x:Name="VersionText" Style="{StaticResource Caption}" Text="" />
-                  <TextBlock x:Name="UpdateInfo" Style="{StaticResource Caption}" Text="Check published GitHub releases manually. No files are installed." />
+                  <TextBlock x:Name="UpdateInfo" Style="{StaticResource Caption}" Text="Check GitHub for a verified portable update. Finish any saved setup before switching versions." />
                   <TextBox x:Name="ReleaseNotes" Margin="0,10,0,0" Visibility="Collapsed" Style="{StaticResource Field}" TextWrapping="Wrap" MaxHeight="190" IsReadOnly="True" VerticalScrollBarVisibility="Auto" />
                 </StackPanel>
               </Border>

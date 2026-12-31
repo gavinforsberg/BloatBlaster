@@ -41,7 +41,7 @@ try {
     }
     if ((Start-Process @options).ExitCode -ne 2) { throw 'Expected refusal to overwrite an existing folder.' }
 
-    $required = @('BloatBlaster.ps1','README.md','GUI\BloatBlaster_GUI.ps1','GUI\Run-Setup.ps1',
+    $required = @('updates\BloatBlaster.Update.exe','BloatBlaster.ps1','README.md','GUI\BloatBlaster_GUI.ps1','GUI\Run-Setup.ps1',
         'GUI\Updates.ps1','GUI\BloatBlaster.ico','Lib\RunState.ps1','Vendors\VendorCleanup.ps1',
         'LICENSE','THIRD_PARTY_NOTICES.md','PRIVACY.md','SECURITY.md','Lib\Tweaks.ps1','Lib\TweakCatalog.ps1','GUI\Tweaks.ps1')
     if (Test-Path -LiteralPath (Join-Path $tree 'Vendors\Win11Debloat')) { throw 'Unexpected legacy scripts.' }
@@ -57,7 +57,7 @@ try {
     $files = Get-ChildItem -LiteralPath $tree -Recurse -File -Force
     foreach ($entry in $files) {
         $relative = $entry.FullName.Substring($tree.Length + 1)
-        if ($relative -match '(^|\\)(Tests|Versions|Build|agents|Logs|Backups|\.git|Profiles)\\|LastUsedSettings\.json$|\.(exe|msi)$') {
+        if ($relative -ne 'updates\BloatBlaster.Update.exe' -and $relative -match '(^|\\)(Tests|Versions|Build|agents|Logs|Backups|\.git|Profiles)\\|LastUsedSettings\.json$|\.(exe|msi)$') {
             throw "Unexpected runtime file: $relative"
         }
         $source = Get-FileHash -LiteralPath (Join-Path $root $relative) -Algorithm SHA256

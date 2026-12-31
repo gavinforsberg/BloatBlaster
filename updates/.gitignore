@@ -1,0 +1,3 @@
+*.exe
+!app.json
+!public.xml

@@ -19,7 +19,7 @@ files before sharing them. BloatBlaster does not upload reports to its author.
 ## Network activity
 
 Connectivity, activation and inventory checks can contact network services.
-Choosing **Check GitHub** requests the latest public release from GitHub.
+Choosing **Check for Updates** requests release metadata and a signed manifest from GitHub. The portable app downloads the package only with your approval.
 WinGet, Windows Update, vendor tools, browsers, installers and management
 agents can contact their providers and follow their own privacy policies.
 Review customer deployment tools and destinations before selecting them.

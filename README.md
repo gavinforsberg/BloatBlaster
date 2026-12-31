@@ -9,14 +9,14 @@ A Windows setup tool for technicians who prepare PCs for delivery. Preview chang
 
 ## Install
 
-| BloatBlaster 3.0.0 | Download | Installation |
+| BloatBlaster 3.1.0 | Download | Installation |
 | --- | --- | --- |
-| Windows x64 | [Portable app (.exe)](https://github.com/gavinforsberg/BloatBlaster/releases/download/v3.0.0/BloatBlaster-Windows-x64-Portable.exe) | Run the app as administrator and choose **Scan & Preview**. |
-| Windows PowerShell 5.1 | [Source code (.zip)](https://github.com/gavinforsberg/BloatBlaster/archive/refs/tags/v3.0.0.zip) | Extract the whole ZIP and open `GUI\BloatBlaster_GUI.cmd`. |
+| Windows x64 | [Portable app (.exe)](https://github.com/gavinforsberg/BloatBlaster/releases/download/v3.1.0/BloatBlaster-Windows-x64-Portable.exe) | Run the app as administrator and choose **Scan & Preview**. |
+| Windows PowerShell 5.1 | [Source code (.zip)](https://github.com/gavinforsberg/BloatBlaster/archive/refs/tags/v3.1.0.zip) | Extract the whole ZIP and open `GUI\BloatBlaster_GUI.cmd`. |
 
-The executable is unsigned. Windows may warn or block launch. Review the [release notes](https://github.com/gavinforsberg/BloatBlaster/releases/tag/v3.0.0) and [SHA-256 checksum](https://github.com/gavinforsberg/BloatBlaster/releases/download/v3.0.0/SHA256SUMS.txt) before running it.
+**Windows updates** · Choose **Settings → Check for Updates** in BloatBlaster 3.1.0 or later. Finish saved setups with the version that started them. The app checks GitHub only on request. Confirm the download, then save your work and exit BloatBlaster when prompted. The updater verifies the signed release manifest and the download’s SHA-256 hash before opening a new portable copy. Choose a new filename to save a portable copy for future launches. Older versions need a manual download first.
 
-**Already using 2.5 or later?** Choose **Settings → Check GitHub** to see the latest release notes. Download updates manually and finish any saved setup with the version that started it.
+The executable is unsigned. Windows may warn or block launch. Review the [release notes](https://github.com/gavinforsberg/BloatBlaster/releases/tag/v3.1.0) and [SHA-256 checksum](https://github.com/gavinforsberg/BloatBlaster/releases/download/v3.1.0/SHA256SUMS.txt) before running it.
 
 Follow the [Quick Start](docs/quickstart.md) for your first PC. **Run setup changes Windows and can remove apps for every user.** Back up important data and check the preview first.
 
@@ -59,6 +59,8 @@ Read the [technician guide](docs/technician-guide.md#drivers-firmware-and-bios) 
 These ideas are unscheduled.
 
 ## Development
+
+See [Windows update signing](updates/README.md) before publishing a release.
 
 Use 64-bit Windows PowerShell 5.1 with Pester installed. From a clean checkout, run the tests and build the portable package.
 
